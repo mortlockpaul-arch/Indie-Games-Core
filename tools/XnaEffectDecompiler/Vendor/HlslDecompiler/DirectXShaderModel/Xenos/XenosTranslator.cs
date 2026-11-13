@@ -16,7 +16,7 @@ namespace HlslDecompiler.DirectXShaderModel.Xenos;
 /// predicated instructions compared against a snapshot of what set the
 /// predicate. What is not handled throws NotSupportedException.
 /// </summary>
-public sealed class XenosTranslator
+public sealed partial class XenosTranslator
 {
     private readonly XenosShader _shader;
     private readonly List<uint> _code = [];
@@ -31,20 +31,49 @@ public sealed class XenosTranslator
     private readonly int _gradientH;
     private readonly int _gradientV;
     private readonly int _previous;
+    // From here up, cube directions moved out of a register written before their fetch.
+    private readonly int _savedDirections;
 
     // The scalar result ps, kept in _previous.x where a *_prev operation reads it.
     private readonly bool _usesPrevious;
 
     // texCUBE compiles to a cube instruction, ALU work that turns its result
     // into face coordinates, and a tfetchCube of those: together a texld of the
-    // direction the cube instruction was given. The lanes that derive from the
-    // cube result, by register, until the fetch; what computes them is skipped.
-    private readonly Dictionary<int, int> _cubeLanes = [];
-    private uint[] _cubeDirection;
+    // direction the cube instruction was given. The lanes that derive from a
+    // cube result, by register, with the cube each comes from, until its fetch;
+    // what computes them is skipped. Several cubes can await their fetches.
+    private readonly Dictionary<int, Cube[]> _cubeLanes = [];
+
+    // The fetch reads the direction from its register; a write to it before
+    // then moves the direction out first (Register is -1 for a constant direction).
+    private sealed class Cube
+    {
+        public uint[] Direction;
+        public int Register;
+        public int Lanes;
+    }
+
+    private readonly List<Cube> _cubesInFlight = [];
 
     // A float register holding (0, 1, FLT_MAX, 0), defined if used.
     private readonly int _constantRegister;
     private bool _usesConstant;
+
+    // The float constants the translation itself defines: a fetch's LOD bias.
+    private readonly Dictionary<(uint, uint, uint, uint), int> _definedConstants = [];
+    // And its fetch offsets, packed several to a register and read through a
+    // swizzle: one 3D, two 2D, or four 1D offsets fit in a float4.
+    private readonly Dictionary<(int Count, uint X, uint Y, uint Z), uint> _offsetSources = [];
+    private readonly List<OffsetRegister> _offsetRegisters = [];
+    private readonly HashSet<int> _usedConstantRegisters;
+
+    private sealed class OffsetRegister
+    {
+        public int Count;
+        public int Register;
+        public int LanesUsed;
+        public readonly float[] Lanes = new float[4];
+    }
 
     private readonly Dictionary<int, int> _vertexInputs = [];
     private readonly List<(DeclUsage Usage, int Index, int Register, int Mask, bool Centroid)> _inputDeclarations = [];
@@ -53,6 +82,14 @@ public sealed class XenosTranslator
     private int _positionOutput = -1;
     private int _pointSizeOutput = -1;
     private readonly HashSet<int> _samplers = [];
+    // Texture sizes the translation asks the caller for, by sampler: the
+    // register of each, declared in the constant table after the shader's own.
+    private readonly Dictionary<int, int> _textureSizes = [];
+    private readonly List<D3D9ConstantDeclaration> _addedDeclarations = [];
+    // Per if and loop emitted, in order, whether it is written [branch] or
+    // [loop]: every loop, and an if that skips code as the Xbox 360 one did,
+    // where XNA's compiler made a branch, not predicated instructions.
+    private readonly List<bool> _hasFlowAttribute = [];
 
     // The predicate: p0 is (snapshot comparison 0), snapshot in _predicate.x.
     private IfComparison _predicateComparison = IfComparison.None;
@@ -64,7 +101,11 @@ public sealed class XenosTranslator
     // With the predicate stack (setp_*_push, setp_pop) the snapshot is p0 itself, 1 or 0.
     private readonly bool _predicateIsBoolean;
 
-    public XenosTranslator(XenosShader shader)
+    public XenosTranslator(XenosShader shader) : this(shader, structuredPredicate: true)
+    {
+    }
+
+    private XenosTranslator(XenosShader shader, bool structuredPredicate)
     {
         _shader = shader;
         _isPixel = shader.Type == ShaderType.Pixel;
@@ -77,16 +118,56 @@ public sealed class XenosTranslator
         _gradientH = first + 5;
         _gradientV = first + 6;
         _previous = first + 7;
+        _savedDirections = first + 8;
         _usesPrevious = UsesPrevious();
         _predicateIsBoolean = UsesPredicateStack();
-        _constantRegister = FreeConstantRegister();
+        _structuredPredicate = structuredPredicate && _predicateIsBoolean;
+        _usedConstantRegisters = new HashSet<int>();
+        foreach (D3D9ConstantDeclaration declaration in _shader.Constants.Declarations)
+        {
+            if (declaration.RegisterSet == RegisterSet.Float4)
+            {
+                for (int i = 0; i < declaration.RegisterCount; i++)
+                {
+                    _usedConstantRegisters.Add(declaration.RegisterIndex + i);
+                }
+            }
+        }
+        for (int i = 0; i < _shader.Literals.Count / 4; i++)
+        {
+            _usedConstantRegisters.Add(_shader.LiteralRegister + i);
+        }
+        _constantRegister = AllocateConstantRegister();
     }
 
-    public byte[] Translate()
+    public byte[] Translate() => Translated().Bytes;
+
+    // With the predicate stack as structure where its counters can be followed,
+    // else as their arithmetic.
+    private (byte[] Bytes, List<bool> FlowAttributes) Translated()
+    {
+        if (_structuredPredicate)
+        {
+            try
+            {
+                return (TranslateOnce(), _hasFlowAttribute);
+            }
+            catch (UnstructuredPredicateException)
+            {
+                var arithmetic = new XenosTranslator(_shader, structuredPredicate: false);
+                return (arithmetic.TranslateOnce(), arithmetic._hasFlowAttribute);
+            }
+        }
+        return (TranslateOnce(), _hasFlowAttribute);
+    }
+
+    private byte[] TranslateOnce()
     {
         DeclareInterface();
+        int body = _code.Count;
         TranslateControlFlow();
         ClosePredicate();
+        DefineConditions(body);
 
         var tokens = new List<uint> { (_isPixel ? 0xFFFF0000u : 0xFFFE0000u) | 0x0300 };
         tokens.AddRange(ConstantTableComment());
@@ -106,41 +187,97 @@ public sealed class XenosTranslator
     /// <summary>The translation, read as the D3D9 path reads bytecode.</summary>
     public ShaderModel TranslateToShaderModel()
     {
-        using var stream = new MemoryStream(Translate());
+        (byte[] bytes, List<bool> flowAttributes) = Translated();
+        using var stream = new MemoryStream(bytes);
         using var reader = new ShaderReader(stream);
-        return reader.ReadShader();
+        ShaderModel model = reader.ReadShader();
+        // The bytecode cannot say which ifs branch: marked on the read instructions.
+        var flow = model.Instructions.OfType<D3D9Instruction>()
+            .Where(i => i.Opcode is Opcode.If or Opcode.IfC or Opcode.Loop).ToList();
+        if (flow.Count != flowAttributes.Count)
+        {
+            throw new InvalidOperationException($"{flow.Count} ifs and loops read, {flowAttributes.Count} emitted");
+        }
+        for (int i = 0; i < flow.Count; i++)
+        {
+            flow[i].HasFlowAttribute = flowAttributes[i];
+        }
+        model.CentroidInSemantic = true;
+        return model;
     }
 
     private int IntegerBase => _isPixel ? 16 : 0;
     private int BoolBase => _isPixel ? 128 : 0;
 
-    // The highest float register neither the constant table nor the literals use.
-    private int FreeConstantRegister()
+    // The highest float register the constant table, the literals and the
+    // translation's own defined constants do not use.
+    private int AllocateConstantRegister()
     {
-        var used = new HashSet<int>();
-        foreach (D3D9ConstantDeclaration declaration in _shader.Constants.Declarations)
-        {
-            if (declaration.RegisterSet == RegisterSet.Float4)
-            {
-                for (int i = 0; i < declaration.RegisterCount; i++)
-                {
-                    used.Add(declaration.RegisterIndex + i);
-                }
-            }
-        }
-        for (int i = 0; i < _shader.Literals.Count / 4; i++)
-        {
-            used.Add(_shader.LiteralRegister + i);
-        }
         for (int register = 255; register >= 0; register--)
         {
-            if (!used.Contains(register))
+            if (_usedConstantRegisters.Add(register))
             {
                 return register;
             }
         }
-        // Virtual register for HLSL recovery only; fxc subsequently validates actual SM3 limits.
-        return 256;
+        throw new NotSupportedException("No free float constant register");
+    }
+
+    // A float4 constant the translation defines itself and reads directly.
+    private uint DefinedConstant(float x, float y, float z, float w = 0)
+    {
+        var key = (BitConverter.SingleToUInt32Bits(x), BitConverter.SingleToUInt32Bits(y),
+            BitConverter.SingleToUInt32Bits(z), BitConverter.SingleToUInt32Bits(w));
+        if (!_definedConstants.TryGetValue(key, out int register))
+        {
+            register = AllocateConstantRegister();
+            _definedConstants[key] = register;
+        }
+        return Source(RegisterType.Const, register);
+    }
+
+    // The offset of a fetch of the dimension's count lanes, reading through a
+    // packed offset register: the lanes the coordinate source replicates, the
+    // offset replicates the same way, through the swizzle.
+    private uint OffsetConstant(int count, float x, float y, float z)
+    {
+        var key = (count, BitConverter.SingleToUInt32Bits(x), BitConverter.SingleToUInt32Bits(y),
+            BitConverter.SingleToUInt32Bits(z));
+        if (_offsetSources.TryGetValue(key, out uint source))
+        {
+            return source;
+        }
+        int lanes = count == 1 ? 1 : count == 2 ? 2 : 3;
+        OffsetRegister packed = _offsetRegisters.FirstOrDefault(r => r.Count == count && r.LanesUsed + lanes <= 4);
+        if (packed == null)
+        {
+            packed = new OffsetRegister
+            {
+                Count = count,
+                Register = AllocateConstantRegister(),
+            };
+            _offsetRegisters.Add(packed);
+        }
+        int lane = packed.LanesUsed;
+        packed.LanesUsed = lane + lanes;
+        packed.Lanes[lane] = x;
+        uint swizzle = count switch
+        {
+            1 => Replicate(lane),
+            2 => Swizzle(lane, lane + 1, lane, lane),
+            _ => Swizzle(0, 1, 2, 0),
+        };
+        if (count > 1)
+        {
+            packed.Lanes[lane + 1] = y;
+        }
+        if (count > 2)
+        {
+            packed.Lanes[lane + 2] = z;
+        }
+        source = Source(RegisterType.Const, packed.Register, swizzle);
+        _offsetSources[key] = source;
+        return source;
     }
 
     // Inputs, then the moves into the registers the microcode reads them from.
@@ -166,8 +303,10 @@ public sealed class XenosTranslator
             int input = 0;
             foreach (XenosDeclaration declaration in _shader.Declarations)
             {
+                // The Xbox 360's compiler samples every COLOR input at the centroid,
+                // whatever the source says: only another input's centroid is the source's.
                 _inputDeclarations.Add((declaration.Usage, declaration.UsageIndex, input, declaration.Mask,
-                    declaration.IsCentroid));
+                    declaration.IsCentroid && declaration.Usage != DeclUsage.Color));
                 Emit(Opcode.Mov, Destination(RegisterType.Temp, declaration.Register, declaration.Mask),
                     Source(RegisterType.Input, input));
                 input++;
@@ -190,7 +329,8 @@ public sealed class XenosTranslator
             int input = 0;
             foreach (XenosVertexInput vertexInput in _shader.VertexInputs)
             {
-                _inputDeclarations.Add((vertexInput.Usage, vertexInput.UsageIndex, input, 0b1111, false));
+                _inputDeclarations.Add((vertexInput.Usage, vertexInput.UsageIndex, input,
+                    FetchedLanes(vertexInput.Address), false));
                 _vertexInputs[vertexInput.Address] = input++;
             }
             int output = 0;
@@ -234,6 +374,19 @@ public sealed class XenosTranslator
             tokens.Add(Destination(RegisterType.Const, _constantRegister, 0b1111));
             tokens.AddRange([BitConverter.SingleToUInt32Bits(0), BitConverter.SingleToUInt32Bits(1),
                 BitConverter.SingleToUInt32Bits(float.MaxValue), 0]);
+        }
+        foreach (((uint x, uint y, uint z, uint w) constant, int register) in
+            _definedConstants.OrderBy(k => k.Value))
+        {
+            tokens.Add(InstructionToken(Opcode.Def, 5));
+            tokens.Add(Destination(RegisterType.Const, register, 0b1111));
+            tokens.AddRange([constant.x, constant.y, constant.z, constant.w]);
+        }
+        foreach (OffsetRegister register in _offsetRegisters)
+        {
+            tokens.Add(InstructionToken(Opcode.Def, 5));
+            tokens.Add(Destination(RegisterType.Const, register.Register, 0b1111));
+            tokens.AddRange(register.Lanes.Select(BitConverter.SingleToUInt32Bits));
         }
     }
 
@@ -294,6 +447,9 @@ public sealed class XenosTranslator
         public bool HasElse;
         // The p0 its body runs on, opened by a predicated jump, until a setp in it.
         public bool? Predicate;
+        // The predicate stack's state where it opened, and at its body's end once in its else.
+        public PredicateState Entry;
+        public PredicateState BodyEnd;
     }
 
     // The control flow program: pairs from the start, up to the first exec's instructions.
@@ -336,7 +492,12 @@ public sealed class XenosTranslator
             {
                 ClosePredicate();
                 Emit(Opcode.Endif);
-                blocks.Pop();
+                Block block = blocks.Pop();
+                if (_structuredPredicate)
+                {
+                    EnterControlFlow();
+                    JoinPredicate(block.HasElse ? block.BodyEnd : block.Entry);
+                }
             }
 
             ControlFlowInstruction cf = instructions[index];
@@ -358,11 +519,24 @@ public sealed class XenosTranslator
                 case ControlFlowOpcode.CondExecEnd:
                 case ControlFlowOpcode.CondExecPredClean:
                 case ControlFlowOpcode.CondExecPredCleanEnd:
-                    ClosePredicate();
-                    EmitBoolIf(cf.BoolAddress, cf.Condition);
-                    TranslateExec(cf, null);
-                    ClosePredicate();
-                    Emit(Opcode.Endif);
+                    {
+                        ClosePredicate();
+                        PredicateState entry = default;
+                        if (_structuredPredicate)
+                        {
+                            EnterControlFlow();
+                            entry = CapturePredicate();
+                        }
+                        EmitBoolIf(cf.BoolAddress, cf.Condition);
+                        TranslateExec(cf, null);
+                        ClosePredicate();
+                        Emit(Opcode.Endif);
+                        if (_structuredPredicate)
+                        {
+                            EnterControlFlow();
+                            JoinPredicate(entry);
+                        }
+                    }
                     break;
                 case ControlFlowOpcode.CondJmp:
                     TranslateJump(cf, index, blocks);
@@ -373,22 +547,34 @@ public sealed class XenosTranslator
                     {
                         throw new NotSupportedException("loop with Repeat=true");
                     }
+                    if (_structuredPredicate)
+                    {
+                        StartLoopPredicate();
+                    }
+                    _hasFlowAttribute.Add(true);
                     Emit(Opcode.Loop, Source(RegisterType.Loop, 0),
                         Source(RegisterType.ConstInt, cf.LoopId - IntegerBase));
                     blocks.Push(new Block { Kind = BlockKind.Loop });
                     break;
                 case ControlFlowOpcode.LoopEnd:
-                    ClosePredicate();
-                    if (cf.IsPredicatedBreak)
                     {
-                        EmitPredicateBreak(cf.Condition);
+                        bool repeatsBreak = _structuredPredicate && RepeatsBreak(cf);
+                        ClosePredicate();
+                        if (cf.IsPredicatedBreak && !repeatsBreak)
+                        {
+                            EmitPredicateBreak(cf.Condition);
+                        }
+                        Emit(Opcode.EndLoop);
+                        if (blocks.Count == 0 || blocks.Peek().Kind != BlockKind.Loop)
+                        {
+                            throw new NotSupportedException("endloop out of a loop");
+                        }
+                        blocks.Pop();
+                        if (_structuredPredicate)
+                        {
+                            EndLoopPredicate(cf);
+                        }
                     }
-                    Emit(Opcode.EndLoop);
-                    if (blocks.Count == 0 || blocks.Peek().Kind != BlockKind.Loop)
-                    {
-                        throw new NotSupportedException("endloop out of a loop");
-                    }
-                    blocks.Pop();
                     break;
                 default:
                     throw new NotSupportedException($"Control flow {cf.Opcode}");
@@ -415,31 +601,45 @@ public sealed class XenosTranslator
         {
             throw new NotSupportedException("A backward jump");
         }
+        if (_structuredPredicate)
+        {
+            EnterControlFlow();
+        }
         if (cf.IsUnconditional)
         {
             if (blocks.Count != 0 && blocks.Peek().Kind == BlockKind.If && blocks.Peek().End == index + 1
                 && !blocks.Peek().HasElse)
             {
                 Emit(Opcode.Else);
-                blocks.Peek().HasElse = true;
-                blocks.Peek().End = target;
+                Block block = blocks.Peek();
+                block.HasElse = true;
+                block.End = target;
+                if (_structuredPredicate)
+                {
+                    block.BodyEnd = CapturePredicate();
+                    RestorePredicate(block.Entry);
+                }
                 return;
             }
             throw new NotSupportedException("An unconditional jump that is not an else");
         }
+        PredicateState entry = _structuredPredicate ? CapturePredicate() : default;
         if (cf.IsPredicated)
         {
             // Jumping when p0 == condition runs the body when it is not.
-            EmitPredicateIf(!cf.Condition);
-            blocks.Push(new Block { Kind = BlockKind.If, End = target, Predicate = !cf.Condition });
+            EmitPredicateIf(!cf.Condition, isBranch: true);
+            _materializedP0 = null;
+            blocks.Push(new Block { Kind = BlockKind.If, End = target, Predicate = !cf.Condition, Entry = entry });
             return;
         }
         EmitBoolIf(cf.BoolAddress, !cf.Condition);
-        blocks.Push(new Block { Kind = BlockKind.If, End = target });
+        blocks.Push(new Block { Kind = BlockKind.If, End = target, Entry = entry });
     }
 
+    // A bool's if skips code, as a jump or a conditional exec: a branch.
     private void EmitBoolIf(int boolAddress, bool condition)
     {
+        _hasFlowAttribute.Add(true);
         Emit(Opcode.If, Source(RegisterType.ConstBool, boolAddress - BoolBase));
         if (!condition)
         {
@@ -457,8 +657,50 @@ public sealed class XenosTranslator
             if ((sequence & 1) != 0)
             {
                 var fetch = new FetchInstruction(d0, d1, d2);
-                SetPredicate(fetch.IsPredicated ? fetch.PredicateCondition : predicate);
+                bool? condition = fetch.IsPredicated ? fetch.PredicateCondition : predicate;
+                if (_structuredPredicate)
+                {
+                    CheckFetch(fetch, condition);
+                }
+                if (!SetPredicate(condition))
+                {
+                    continue;
+                }
+                if (_structuredPredicate)
+                {
+                    EmitZeroReads();
+                }
                 TranslateFetch(fetch, address);
+                if (_structuredPredicate)
+                {
+                    ForgetCounters(fetch.Destination, FetchWrittenLanes(fetch));
+                }
+            }
+            else if (_structuredPredicate)
+            {
+                var alu = new AluInstruction(d0, d1, d2);
+                bool? condition = alu.IsPredicated ? alu.PredicateCondition : predicate;
+                CheckCounterReads(alu, condition);
+                // What only moves the stack runs inside the ifs open; a clear on
+                // !p0 is a break of its own.
+                if (ClearsUnlessP0(alu, condition))
+                {
+                    if (KnownP0().Length == 0)
+                    {
+                        continue;
+                    }
+                }
+                else if (condition != null || !IsStackOnly(alu))
+                {
+                    if (!SetPredicate(condition))
+                    {
+                        continue;
+                    }
+                }
+                EmitZeroReads();
+                _instructionCondition = condition;
+                TranslateAlu(alu);
+                ForgetWrittenCounters(alu);
             }
             else
             {
@@ -472,6 +714,25 @@ public sealed class XenosTranslator
                 }
             }
         }
+    }
+
+    // The lanes of a vertex input its fetch reads, x up to the last: the width
+    // the source declared it (a float3 fetches xyz_ or xyz1). The fetch's format
+    // is the runtime's to patch, so the destination swizzle is what tells.
+    private int FetchedLanes(int address)
+    {
+        IReadOnlyList<uint> code = _shader.Microcode;
+        var fetch = new FetchInstruction(code[address * 3], code[address * 3 + 1], code[address * 3 + 2]);
+        int width = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            int lane = (fetch.DestinationSwizzle >> (3 * i)) & 0b111;
+            if (lane < 4)
+            {
+                width = Math.Max(width, lane + 1);
+            }
+        }
+        return width == 0 ? 0b1111 : (1 << width) - 1;
     }
 
     // The predicate stack, or a setp that runs under a predicate: the snapshot
@@ -510,33 +771,44 @@ public sealed class XenosTranslator
     }
 
     // Predication: one ifc around a run of instructions on the same condition,
-    // its else around the opposite run.
-    private void SetPredicate(bool? condition)
+    // its else around the opposite run. Whether the instruction runs anywhere.
+    private bool SetPredicate(bool? condition)
     {
+        if (_structuredPredicate)
+        {
+            Literal[] required = Required(condition);
+            if (required == null)
+            {
+                return false;
+            }
+            OpenConditions(required);
+            return true;
+        }
         // Inside a block a predicated jump opened on this condition, it holds.
         if (condition != null && _openPredicate == null && _blocks.Count != 0
             && _blocks.Peek().Predicate == condition && !_blocks.Peek().HasElse)
         {
-            return;
+            return true;
         }
         if (condition == _openPredicate)
         {
-            return;
+            return true;
         }
         if (condition != null && _openPredicate != null && !_openPredicateHasElse)
         {
             Emit(Opcode.Else);
             _openPredicate = condition;
             _openPredicateHasElse = true;
-            return;
+            return true;
         }
         ClosePredicate();
         if (condition is bool open)
         {
-            EmitPredicateIf(open);
+            EmitPredicateIf(open, isBranch: false);
             _openPredicate = open;
             _openPredicateHasElse = false;
         }
+        return true;
     }
 
     private void ForgetBlockPredicates()
@@ -549,6 +821,7 @@ public sealed class XenosTranslator
 
     private void ClosePredicate()
     {
+        CloseConditions();
         if (_openPredicate != null)
         {
             Emit(Opcode.Endif);
@@ -556,18 +829,30 @@ public sealed class XenosTranslator
         }
     }
 
-    private void EmitPredicateIf(bool condition)
+    // A predicated jump's if is a branch; predicated instructions' is not.
+    private void EmitPredicateIf(bool condition, bool isBranch)
     {
+        if (_structuredPredicate)
+        {
+            EmitStructuredPredicateIf(condition, isBranch);
+            return;
+        }
         if (_predicateComparison == IfComparison.None)
         {
             throw new NotSupportedException("A predicate read before it is set");
         }
+        _hasFlowAttribute.Add(isBranch);
         Emit(Opcode.IfC, (int)(condition ? _predicateComparison : Opposite(_predicateComparison)),
             Source(RegisterType.Temp, _predicate, Swizzle(0, 0, 0, 0)), Zero());
     }
 
     private void EmitPredicateBreak(bool condition)
     {
+        if (_structuredPredicate)
+        {
+            EmitStructuredPredicateBreak(condition);
+            return;
+        }
         if (_predicateComparison == IfComparison.None)
         {
             throw new NotSupportedException("A predicate read before it is set");
@@ -626,9 +911,71 @@ public sealed class XenosTranslator
                     WriteFetchResult(fetch, Source(RegisterType.Temp, _scratch2));
                 }
                 break;
+            case FetchOpcode.GetTextureComputedLod:
+                TranslateComputedLod(fetch);
+                break;
             default:
                 throw new NotSupportedException($"Fetch {fetch.Opcode}");
         }
+    }
+
+    /// <summary>
+    /// The LOD a fetch at the source would sample at. SM3 has no instruction
+    /// for it, and it depends on the texture's size, which the shader does not
+    /// hold: the size is a uniform the caller sets. The LOD is log2 of the
+    /// longer of the coordinates' screen gradients in texels, isotropic and
+    /// unclamped, as the fetch constant's state is not in the shader either.
+    /// </summary>
+    private void TranslateComputedLod(FetchInstruction fetch)
+    {
+        if (!_isPixel)
+        {
+            throw new NotSupportedException("A computed LOD in a vertex shader");
+        }
+        if (fetch.Dimension != FetchDimension.D2)
+        {
+            throw new NotSupportedException($"A computed LOD of a {fetch.Dimension} texture");
+        }
+        if (fetch.LodBias != 0)
+        {
+            // XNA's assembler takes no bias on getCompTexLOD.
+            throw new NotSupportedException("A computed LOD with a bias");
+        }
+        uint size = TextureSize(fetch.TextureFetchConstant);
+        int x = fetch.TextureSourceSwizzle & 3, y = (fetch.TextureSourceSwizzle >> 2) & 3;
+        uint coordinates = Source(RegisterType.Temp, fetch.Source, Swizzle(x, y, x, y));
+        uint all = Destination(RegisterType.Temp, _scratch2, 0b1111);
+        uint gradients = Source(RegisterType.Temp, _scratch2);
+        // x, y: ddx of the coordinates, z, w: their ddy, in texels, squared.
+        Emit(Opcode.DSX, Destination(RegisterType.Temp, _scratch2, 0b0011), coordinates);
+        Emit(Opcode.DSY, Destination(RegisterType.Temp, _scratch2, 0b1100), coordinates);
+        Emit(Opcode.Mul, all, gradients, WithSwizzle(size, Swizzle(0, 1, 0, 1)));
+        Emit(Opcode.Mul, all, gradients, gradients);
+        // The squared lengths in x, y, the longer in x; half its log is the LOD's.
+        Emit(Opcode.Add, Destination(RegisterType.Temp, _scratch2, 0b0011),
+            Source(RegisterType.Temp, _scratch2, Swizzle(0, 2, 2, 2)), Source(RegisterType.Temp, _scratch2, Swizzle(1, 3, 3, 3)));
+        Emit(Opcode.Max, Destination(RegisterType.Temp, _scratch2, 0b0001),
+            Source(RegisterType.Temp, _scratch2, Replicate(0)), Source(RegisterType.Temp, _scratch2, Replicate(1)));
+        Emit(Opcode.Log, all, Source(RegisterType.Temp, _scratch2, Replicate(0)));
+        Emit(Opcode.Mul, all, gradients, DefinedConstant(0.5f, 0.5f, 0.5f, 0.5f));
+        WriteFetchResult(fetch, gradients);
+    }
+
+    // A sampler's texture size, as a float2 uniform named after the sampler,
+    // in the lowest float register nothing else uses.
+    private uint TextureSize(int sampler)
+    {
+        if (!_textureSizes.TryGetValue(sampler, out int register))
+        {
+            register = Enumerable.Range(0, 256).First(r => _usedConstantRegisters.Add(r));
+            _textureSizes[sampler] = register;
+            string name = _shader.Constants.Declarations
+                .FirstOrDefault(d => d.RegisterSet == RegisterSet.Sampler && d.ContainsIndex(sampler))?.Name
+                ?? $"s{sampler}";
+            _addedDeclarations.Add(new D3D9ConstantDeclaration(name + "_size", RegisterSet.Float4, (short)register, 1,
+                new ShaderTypeInfo(ParameterClass.Vector, ParameterType.Float, 1, 2, 1, null)));
+        }
+        return Source(RegisterType.Const, register);
     }
 
     private uint PairSwizzle(FetchInstruction fetch)
@@ -649,10 +996,6 @@ public sealed class XenosTranslator
 
     private void TranslateTextureFetch(FetchInstruction fetch)
     {
-        if (fetch.LodBias != 0 || fetch.OffsetX != 0 || fetch.OffsetY != 0 || fetch.OffsetZ != 0)
-        {
-            throw new NotSupportedException("A texture fetch with an LOD bias or offset");
-        }
         // A vertex shader's texture fetch constants start at 16.
         int sampler = fetch.TextureFetchConstant - (_isPixel ? 0 : 16);
         _samplers.Add(sampler);
@@ -660,22 +1003,45 @@ public sealed class XenosTranslator
         uint[] coordinates = [Source(RegisterType.Temp, fetch.Source, FetchSourceSwizzle(fetch, count))];
         if (fetch.Dimension == FetchDimension.Cube)
         {
-            if (!_cubeLanes.ContainsKey(fetch.Source))
+            if (fetch.OffsetX != 0 || fetch.OffsetY != 0 || fetch.OffsetZ != 0)
             {
-                throw new NotSupportedException("A cube fetch not from a cube instruction");
+                // The offset shifts a face's texel address; the direction the
+                // texCUBE lowering samples has no texel address to shift.
+                throw new NotSupportedException("A cube fetch with a texel offset");
             }
-            coordinates = _cubeDirection;
-            _cubeLanes.Clear();
+            Cube cube = CubeOf(fetch.Source, FetchLanes(fetch, count))
+                ?? CubeOf(fetch.Source, 0b1111)
+                ?? throw new NotSupportedException("A cube fetch not from a cube instruction");
+            coordinates = cube.Direction;
+            ForgetCube(cube);
         }
         else
         {
             CheckNotFromCube(fetch.Source, FetchLanes(fetch, count));
+            if (fetch.OffsetX != 0 || fetch.OffsetY != 0 || fetch.OffsetZ != 0)
+            {
+                // SM3 has no fetch offsets. The Xenos one shifts the texel
+                // address by half texels at the sampled LOD; this adds that
+                // number to the fetch coordinates instead - exact when the
+                // addressing counts coordinates as texels, off by the texel
+                // size otherwise, and the translator has no texture size to
+                // scale it by.
+                Emit(Opcode.Add,
+                    Destination(RegisterType.Temp, _scratch1, 0b1111), coordinates[0],
+                    OffsetConstant(count, fetch.OffsetX * 0.5f, fetch.OffsetY * 0.5f, fetch.OffsetZ * 0.5f));
+                coordinates = [Source(RegisterType.Temp, _scratch1)];
+            }
         }
+        float bias = fetch.LodBias / 16.0f;
         uint samplerSource = Source(RegisterType.Sampler, sampler);
         uint result = Destination(RegisterType.Temp, _scratch2, 0b1111);
 
         if (fetch.UseRegisterGradients)
         {
+            if (fetch.LodBias != 0)
+            {
+                throw new NotSupportedException("An LOD bias with register gradients");
+            }
             Emit(Opcode.TexLDD, [result, .. coordinates, samplerSource,
                 Source(RegisterType.Temp, _gradientH), Source(RegisterType.Temp, _gradientV)]);
         }
@@ -683,8 +1049,17 @@ public sealed class XenosTranslator
         {
             // The LOD, or with the computed one the bias, goes in w.
             Emit(Opcode.Mov, [Destination(RegisterType.Temp, _scratch1, 0b0111), .. coordinates]);
-            Emit(Opcode.Mov, Destination(RegisterType.Temp, _scratch1, 0b1000),
-                Source(RegisterType.Temp, _lod, Swizzle(0, 0, 0, 0)));
+            if (fetch.LodBias != 0)
+            {
+                Emit(Opcode.Add, Destination(RegisterType.Temp, _scratch1, 0b1000),
+                    Source(RegisterType.Temp, _lod, Swizzle(0, 0, 0, 0)),
+                    DefinedConstant(bias, bias, bias, bias));
+            }
+            else
+            {
+                Emit(Opcode.Mov, Destination(RegisterType.Temp, _scratch1, 0b1000),
+                    Source(RegisterType.Temp, _lod, Swizzle(0, 0, 0, 0)));
+            }
             if (fetch.UseComputedLod)
             {
                 Emit(Opcode.Tex, (int)TexldControls.Bias, result, Source(RegisterType.Temp, _scratch1), samplerSource);
@@ -694,11 +1069,20 @@ public sealed class XenosTranslator
                 Emit(Opcode.TexLDL, result, Source(RegisterType.Temp, _scratch1), samplerSource);
             }
         }
+        else if (fetch.LodBias != 0 && fetch.UseComputedLod && _isPixel)
+        {
+            // A bias on the computed LOD: tex2Dbias.
+            Emit(Opcode.Mov, [Destination(RegisterType.Temp, _scratch1, 0b0111), .. coordinates]);
+            Emit(Opcode.Mov, Destination(RegisterType.Temp, _scratch1, 0b1000),
+                DefinedConstant(bias, bias, bias, bias));
+            Emit(Opcode.Tex, (int)TexldControls.Bias, result, Source(RegisterType.Temp, _scratch1), samplerSource);
+        }
         else if (!fetch.UseComputedLod || !_isPixel)
         {
-            // Neither LOD, or a vertex shader's, which has no derivatives: LOD 0.
+            // Neither LOD, or a vertex shader's, which has no derivatives: LOD 0, biased where it has one.
             Emit(Opcode.Mov, [Destination(RegisterType.Temp, _scratch1, 0b0111), .. coordinates]);
-            Emit(Opcode.Mov, Destination(RegisterType.Temp, _scratch1, 0b1000), Zero());
+            Emit(Opcode.Mov, Destination(RegisterType.Temp, _scratch1, 0b1000),
+                fetch.LodBias != 0 ? DefinedConstant(bias, bias, bias, bias) : Zero());
             Emit(Opcode.TexLDL, result, Source(RegisterType.Temp, _scratch1), samplerSource);
         }
         else
@@ -717,7 +1101,7 @@ public sealed class XenosTranslator
         {
             written |= ((swizzle >> (3 * i)) & 0b111) != 7 ? 1 << i : 0;
         }
-        MarkCubeLanes(new Target(RegisterType.Temp, fetch.Destination, false), written, true, false);
+        MarkCubeLanes(new Target(RegisterType.Temp, fetch.Destination, false), written, true, null);
         var lanes = new int[4];
         int fromValue = 0, zero = 0, one = 0;
         for (int i = 0; i < 4; i++)
@@ -780,8 +1164,9 @@ public sealed class XenosTranslator
         Target scalarTarget = alu.IsExport ? target : new Target(RegisterType.Temp, alu.ScalarDestination, false);
 
         // Co-issued halves read before either writes: a vector result the scalar
-        // half reads goes through scratch.
+        // half reads goes through scratch. A push followed as structure writes none.
         bool scalarReadsVectorResult = vectorMask != 0 && !target.IsExport
+            && !(_structuredPredicate && IsPush(alu.VectorOpcode))
             && ScalarReadsTemp(alu, target.Register);
         Target vectorWrite = scalarReadsVectorResult ? new Target(RegisterType.Temp, _scratch0, false) : vectorTarget;
 
@@ -792,17 +1177,15 @@ public sealed class XenosTranslator
         {
             // What reads lanes from the cube result only feeds the cube fetch: it
             // is skipped, and the lanes it writes derive from the cube in turn.
-            bool vectorFromCube = vectorRuns && (alu.VectorOpcode == AluVectorOpcode.Cube
-                || ReadsCubeLanes(alu, vectorMask));
-            bool scalarFromCube = scalarRuns && ScalarReadsCubeLanes(alu);
-            if (vectorFromCube && alu.VectorOpcode == AluVectorOpcode.Cube)
-            {
-                TranslateVector(alu, vectorTarget, vectorMask);
-            }
-            MarkCubeLanes(vectorTarget, vectorMask, vectorRuns, vectorFromCube);
-            MarkCubeLanes(scalarTarget, scalarMask, scalarRuns, scalarFromCube);
-            vectorRuns &= !vectorFromCube;
-            scalarRuns &= !scalarFromCube;
+            // Both halves read before either writes.
+            Cube vectorCube = !vectorRuns ? null
+                : alu.VectorOpcode == AluVectorOpcode.Cube ? StartCube(alu, vectorTarget)
+                : CubeRead(alu, vectorMask);
+            Cube scalarCube = scalarRuns ? ScalarCubeRead(alu) : null;
+            MarkCubeLanes(vectorTarget, vectorMask, vectorRuns, vectorCube);
+            MarkCubeLanes(scalarTarget, scalarMask, scalarRuns, scalarCube);
+            vectorRuns &= vectorCube == null;
+            scalarRuns &= scalarCube == null;
             scalarReadsVectorResult &= vectorRuns && scalarRuns;
             vectorWrite = scalarReadsVectorResult ? vectorWrite : vectorTarget;
         }
@@ -869,56 +1252,155 @@ public sealed class XenosTranslator
         throw new NotSupportedException($"Export {export}");
     }
 
-    private void MarkCubeLanes(Target target, int mask, bool runs, bool fromCube)
+    // cube r, v.zzxy, v.yxzz: the direction is the first operand's z, w, x.
+    private Cube StartCube(AluInstruction alu, Target target)
+    {
+        if (target.Type != RegisterType.Temp)
+        {
+            throw new NotSupportedException("A cube exported");
+        }
+        int x = VectorComponent(alu, 1, 2), y = VectorComponent(alu, 1, 3), z = VectorComponent(alu, 1, 0);
+        var cube = new Cube
+        {
+            Direction = AluSource(alu, 1, Swizzle(x, y, z, z)),
+            Register = alu.SourceIsTemp(1) ? alu.SourceRegister(1) & 0x3F : -1,
+            Lanes = 1 << x | 1 << y | 1 << z,
+        };
+        _cubesInFlight.Add(cube);
+        return cube;
+    }
+
+    // Moves the direction into a register of its own, the first no other cube holds.
+    private void SaveDirection(Cube cube)
+    {
+        int register = _savedDirections;
+        while (_cubesInFlight.Any(c => c.Register == register))
+        {
+            register++;
+        }
+        if (register >= _lowestConditionRegister)
+        {
+            throw new UnstructuredPredicateException("No temp left for a cube direction");
+        }
+        Emit(Opcode.Mov, [Destination(RegisterType.Temp, register, 0b0111), .. cube.Direction]);
+        cube.Direction = [Source(RegisterType.Temp, register, Swizzle(0, 1, 2, 2))];
+        cube.Register = register;
+        cube.Lanes = 0b0111;
+    }
+
+    // The fetch has read its direction: its lanes derive from nothing now.
+    private void ForgetCube(Cube cube)
+    {
+        foreach (int register in _cubeLanes.Keys.ToList())
+        {
+            Cube[] cubes = _cubeLanes[register];
+            for (int i = 0; i < 4; i++)
+            {
+                if (cubes[i] == cube)
+                {
+                    cubes[i] = null;
+                }
+            }
+            if (cubes.All(c => c == null))
+            {
+                _cubeLanes.Remove(register);
+            }
+        }
+        _cubesInFlight.Remove(cube);
+    }
+
+    // The written lanes derive from the cube, or from none.
+    private void MarkCubeLanes(Target target, int mask, bool runs, Cube cube)
     {
         if (!runs || mask == 0)
         {
             return;
         }
-        if (fromCube && target.IsExport)
+        if (cube != null && target.IsExport)
         {
             throw new NotSupportedException("A cube result exported");
         }
-        int lanes = _cubeLanes.GetValueOrDefault(target.Register);
-        lanes = fromCube ? lanes | mask : lanes & ~mask;
-        if (lanes == 0)
+        if (cube == null && !target.IsExport && target.Type == RegisterType.Temp)
+        {
+            foreach (Cube overwritten in _cubesInFlight.Where(c =>
+                c.Register == target.Register && (c.Lanes & mask) != 0))
+            {
+                SaveDirection(overwritten);
+            }
+        }
+        Cube[] cubes = _cubeLanes.GetValueOrDefault(target.Register) ?? new Cube[4];
+        for (int i = 0; i < 4; i++)
+        {
+            if ((mask & (1 << i)) != 0)
+            {
+                cubes[i] = cube;
+            }
+        }
+        if (cubes.All(c => c == null))
         {
             _cubeLanes.Remove(target.Register);
         }
         else
         {
-            _cubeLanes[target.Register] = lanes;
+            _cubeLanes[target.Register] = cubes;
         }
     }
 
-    // Whether the vector half reads lanes of the cube result.
-    private bool ReadsCubeLanes(AluInstruction alu, int mask)
+    // The cube these lanes of the register derive from, if any.
+    private Cube CubeOf(int register, int lanes)
     {
-        for (int i = 1; i <= VectorOperandCount(alu.VectorOpcode); i++)
+        Cube found = null;
+        if (_cubeLanes.TryGetValue(register, out Cube[] cubes))
         {
-            if (alu.SourceIsTemp(i) && _cubeLanes.TryGetValue(alu.SourceRegister(i) & 0x3F, out int lanes)
-                && (VectorLanesRead(alu, i, mask) & lanes) != 0)
+            for (int i = 0; i < 4; i++)
             {
-                return true;
+                if ((lanes & (1 << i)) != 0 && cubes[i] != null)
+                {
+                    if (found != null && found != cubes[i])
+                    {
+                        throw new NotSupportedException("Lanes of two cube results read together");
+                    }
+                    found = cubes[i];
+                }
             }
         }
-        return false;
+        return found;
     }
 
-    private bool ScalarReadsCubeLanes(AluInstruction alu)
+    // The cube whose result lanes the vector half reads, if any.
+    private Cube CubeRead(AluInstruction alu, int mask)
+    {
+        Cube found = null;
+        for (int i = 1; i <= VectorOperandCount(alu.VectorOpcode); i++)
+        {
+            if (alu.SourceIsTemp(i)
+                && CubeOf(alu.SourceRegister(i) & 0x3F, VectorLanesRead(alu, i, mask)) is Cube cube)
+            {
+                if (found != null && found != cube)
+                {
+                    throw new NotSupportedException("Lanes of two cube results read together");
+                }
+                found = cube;
+            }
+        }
+        return found;
+    }
+
+    private Cube ScalarCubeRead(AluInstruction alu)
     {
         int a = ScalarA(alu), b = ScalarB(alu);
         switch (ScalarOperandForm(alu.ScalarOpcode))
         {
             case 1:
             case 2:
-                return alu.SourceIsTemp(3) && _cubeLanes.TryGetValue(alu.SourceRegister(3) & 0x3F, out int lanes)
-                    && ((1 << a | (ScalarOperandForm(alu.ScalarOpcode) == 2 ? 1 << b : 0)) & lanes) != 0;
+                return alu.SourceIsTemp(3)
+                    ? CubeOf(alu.SourceRegister(3) & 0x3F,
+                        1 << a | (ScalarOperandForm(alu.ScalarOpcode) == 2 ? 1 << b : 0))
+                    : null;
             case 3:
-                return _cubeLanes.TryGetValue(alu.ScalarConstantOperationTemp, out int tempLanes)
-                    && ((1 << b) & tempLanes) != 0;
+                return CubeOf(alu.ScalarConstantOperationTemp, 1 << b);
             default:
-                return false;
+                return null;
         }
     }
 
@@ -954,7 +1436,8 @@ public sealed class XenosTranslator
 
     private void CheckNotFromCube(int register, int lanes)
     {
-        if (_cubeLanes.TryGetValue(register, out int cube) && (cube & lanes) != 0)
+        if (_cubeLanes.TryGetValue(register, out Cube[] cubes)
+            && Enumerable.Range(0, 4).Any(i => (lanes & (1 << i)) != 0 && cubes[i] != null))
         {
             throw new NotSupportedException("A cube result read other than by its fetch");
         }
@@ -1065,17 +1548,6 @@ public sealed class XenosTranslator
             case AluVectorOpcode.Max:
                 Emit(Opcode.Max, [destination, .. S(1), .. S(2)]);
                 break;
-            case AluVectorOpcode.Cube:
-                {
-                    // cube r, v.zzxy, v.yxzz: the direction is the first operand's z, w, x.
-                    if (target.Type != RegisterType.Temp)
-                    {
-                        throw new NotSupportedException("A cube exported");
-                    }
-                    int x = VectorComponent(alu, 1, 2), y = VectorComponent(alu, 1, 3), z = VectorComponent(alu, 1, 0);
-                    _cubeDirection = AluSource(alu, 1, Swizzle(x, y, z, z));
-                }
-                break;
             case AluVectorOpcode.MaxA:
                 if (_isPixel)
                 {
@@ -1181,6 +1653,11 @@ public sealed class XenosTranslator
                         AluVectorOpcode.SetpGtPush => IfComparison.GT,
                         _ => IfComparison.GE,
                     };
+                    if (_structuredPredicate)
+                    {
+                        Push(alu, comparison, mask);
+                        break;
+                    }
                     // x: the counter, from the first operand's x, 0 where it is 0 and
                     // the second's x passes, else one more. w likewise sets p0.
                     if (mask != 0)
@@ -1441,6 +1918,15 @@ public sealed class XenosTranslator
                     {
                         throw new NotSupportedException("A predicate set under a different predicate");
                     }
+                    if (_structuredPredicate)
+                    {
+                        if (mask != 0)
+                        {
+                            throw new NotSupportedException("A setp's result");
+                        }
+                        SetPredicateComparison(A(), comparison);
+                        break;
+                    }
                     if (_predicateIsBoolean)
                     {
                         EmitComparison(Destination(RegisterType.Temp, _predicate, 0b0001), A(), comparison);
@@ -1459,6 +1945,12 @@ public sealed class XenosTranslator
                     // 0 where the predicate is set, 1 where it is not.
                     throw new NotSupportedException("A setp's result");
                 }
+                break;
+            case AluScalarOpcode.SetpPop when _structuredPredicate:
+            case AluScalarOpcode.SetpInv when _structuredPredicate:
+            case AluScalarOpcode.SetpRstr when _structuredPredicate:
+            case AluScalarOpcode.SetpClr when _structuredPredicate:
+                MoveStack(alu, mask);
                 break;
             case AluScalarOpcode.SetpPop:
                 {
@@ -1563,11 +2055,8 @@ public sealed class XenosTranslator
                 break;
             case AluScalarOpcode.MaxAs:
             case AluScalarOpcode.MaxAsf:
-                if (_isPixel)
-                {
-                    // ps_3_0 has no address register: its register type 3 is t#.
-                    throw new NotSupportedException("maxas in a pixel shader");
-                }
+                // ps_3_0 has no address register, but no t# either: its
+                // register type 3 is a0 here, as in a vertex shader.
                 if (alu.ScalarOpcode == AluScalarOpcode.MaxAs)
                 {
                     // mova rounds to the nearest, as maxas does.
@@ -1644,7 +2133,7 @@ public sealed class XenosTranslator
     private uint[] ConstantTableComment()
     {
         ConstantTable table = _shader.Constants;
-        IList<D3D9ConstantDeclaration> declarations = table.Declarations;
+        IList<D3D9ConstantDeclaration> declarations = [.. table.Declarations, .. _addedDeclarations];
         var data = new List<byte>();
         void Int(int value) => data.AddRange(BitConverter.GetBytes(value));
         void Short(int value) => data.AddRange(BitConverter.GetBytes((short)value));
@@ -1662,6 +2151,7 @@ public sealed class XenosTranslator
         Int(0);
 
         var typeFixups = new List<(int At, ShaderTypeInfo Type)>();
+        var defaultValueFixups = new List<(int At, byte[] Value)>();
         foreach (D3D9ConstantDeclaration declaration in declarations)
         {
             strings.Add((data.Count, declaration.Name));
@@ -1672,6 +2162,7 @@ public sealed class XenosTranslator
             Short(0);
             typeFixups.Add((data.Count, declaration.TypeInfo));
             Int(0);
+            defaultValueFixups.Add((data.Count, declaration.DefaultValue));
             Int(0);
         }
 
@@ -1701,6 +2192,19 @@ public sealed class XenosTranslator
                 }
             }
         }
+
+        // A default value is the initializer in register layout, after the type
+        // infos, so each offset can point at it. The reader already read the Xbox
+        // 360 table's value little-endian; a null one stays offset 0.
+        foreach ((int at, byte[] value) in defaultValueFixups)
+        {
+            if (value is { Length: > 0 })
+            {
+                patches.Add((at, data.Count));
+                data.AddRange(value);
+            }
+        }
+
         foreach ((int at, string text) in strings)
         {
             patches.Add((at, data.Count));

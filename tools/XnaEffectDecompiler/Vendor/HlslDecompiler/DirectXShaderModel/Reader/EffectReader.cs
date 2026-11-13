@@ -73,15 +73,6 @@ public class EffectReader : BinaryReader
             .Where(bytecode => bytecode != null)];
     }
 
-    public D3D9Effect ReadXboxEffect()
-    {
-        byte[] file = ReadBytes((int)(BaseStream.Length - BaseStream.Position));
-        int offset = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(4));
-        if (offset < 8 || offset + 8 > file.Length || System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(offset)) != Fx20)
-            throw new InvalidDataException("Invalid Xbox effect wrapper");
-        return D3D9EffectStructureReader.Read(file[offset..], true);
-    }
-
     public D3D9Effect ReadD3D9Effect()
     {
         byte[] file = ReadBytes((int)(BaseStream.Length - BaseStream.Position));

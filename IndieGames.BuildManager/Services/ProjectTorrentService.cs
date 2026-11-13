@@ -49,7 +49,9 @@ public sealed class ProjectTorrentService : IAsyncDisposable
         ProjectBundle.ValidateSegment(folderName);
         string id = Guid.NewGuid().ToString("N");
         string directory = Path.Combine(StateDirectory, "shares", id);
-        string package = Path.Combine(directory, id + ".zip");
+        string packageName = TorrentCatalogue.CreatePackageName(plan.Name, plan.PackageKind, plan.PackageVersion);
+        string package = Path.Combine(directory, packageName);
+        string torrentPath = Path.ChangeExtension(package, ".torrent");
         Directory.CreateDirectory(directory);
         bool retained = false;
         try
@@ -61,7 +63,9 @@ public sealed class ProjectTorrentService : IAsyncDisposable
         {
             var candidate = catalogue.Projects[i];
             if (candidate.PackageKind != plan.PackageKind || !candidate.Name.Equals(plan.Name, StringComparison.OrdinalIgnoreCase) ||
-                !candidate.FolderName.Equals(folderName, StringComparison.OrdinalIgnoreCase) || candidate.FileCount != plan.Files.Count || candidate.UnpackedBytes != plan.TotalBytes) continue;
+                !candidate.FolderName.Equals(folderName, StringComparison.OrdinalIgnoreCase) || candidate.FileCount != plan.Files.Count ||
+                candidate.UnpackedBytes != plan.TotalBytes || candidate.PackageName != packageName ||
+                !string.Equals(candidate.PackageVersion, plan.PackageVersion, StringComparison.Ordinal)) continue;
             string cached = CachedPackagePath(candidate);
             if (!File.Exists(cached)) continue;
             string existingContent = candidate.ContentSha256;
@@ -76,7 +80,6 @@ public sealed class ProjectTorrentService : IAsyncDisposable
             }
             catch (Exception error) when (error is IOException or InvalidDataException) { continue; }
             if (!existingContent.Equals(content.Fingerprint, StringComparison.OrdinalIgnoreCase)) continue;
-            if (string.IsNullOrWhiteSpace(candidate.PackageVersion)) candidate = candidate with { PackageVersion = plan.PackageVersion };
             if (!string.IsNullOrEmpty(iconBase64)) candidate = candidate with { IconBase64 = iconBase64 };
             catalogue.Projects[i] = candidate;
             await catalogue.SaveAsync(LocalCataloguePath, token);
@@ -88,12 +91,11 @@ public sealed class ProjectTorrentService : IAsyncDisposable
             if (!Uri.TryCreate(tracker, UriKind.Absolute, out var uri) || uri.Scheme is not ("udp" or "http" or "https")) throw new InvalidDataException("Invalid tracker URL.");
             creator.Announces.Add(new List<string> { tracker });
         }
-        string torrentPath = Path.Combine(directory, id + ".torrent");
         await creator.CreateAsync(new TorrentFileSource(package), torrentPath, token);
         byte[] metadata = await File.ReadAllBytesAsync(torrentPath, token);
         var torrent = await Torrent.LoadAsync(metadata);
         await using var input = File.OpenRead(package);
-        var project = new TorrentProject { PackageKind = plan.PackageKind, PackageVersion = plan.PackageVersion, Id = id, Name = plan.Name, FolderName = folderName, PackageName = id + ".zip",
+        var project = new TorrentProject { PackageKind = plan.PackageKind, PackageVersion = plan.PackageVersion, Id = id, Name = plan.Name, FolderName = folderName, PackageName = packageName,
             PackageBytes = input.Length, UnpackedBytes = plan.TotalBytes, FileCount = plan.Files.Count,
             Sha256 = Convert.ToHexString(await SHA256.HashDataAsync(input, token)), ContentSha256 = content.Fingerprint, InfoHash = torrent.InfoHashes.V1!.ToHex(),
             TorrentBase64 = Convert.ToBase64String(metadata), IconBase64 = iconBase64, CreatedUtc = DateTimeOffset.UtcNow };
@@ -112,7 +114,7 @@ public sealed class ProjectTorrentService : IAsyncDisposable
                 {
                     try
                     {
-                        File.Delete(package); File.Delete(Path.Combine(directory, id + ".torrent"));
+                        File.Delete(package); File.Delete(torrentPath);
                         if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
                     }
                     catch (IOException) { }

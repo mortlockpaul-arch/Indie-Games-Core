@@ -18,6 +18,7 @@ public partial class TorrentWindow : Window
         public TorrentProject Project { get; } = project;
         public ImageSource? Icon { get; private set; } = icon;
         public void SetIcon(ImageSource? value) { Icon=value; PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(nameof(Icon))); }
+        public string DisplayName => FormatPackageDisplayName(Project);
         public string KindLabel => Project.PackageKind == "Game" ? "Playable game" : "Source files";
         public string Publication { get; private set; } = "Local · not submitted";
         public void SetPublication(string value) { Publication=value; PropertyChanged?.Invoke(this,new(nameof(Publication))); }
@@ -279,6 +280,53 @@ public partial class TorrentWindow : Window
         if(row==null) { row=CreateRow(project); _rows.Add(row); }
         return row;
     }
+    private static string FormatPackageDisplayName(TorrentProject project)
+    {
+        string kind = project.PackageKind == "Game" ? "game" : "source";
+        string version = project.PackageVersion?.Trim() ?? "";
+        string versionLabel = version.Length == 0 ? "version unknown"
+            : version.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? version : $"v{version}";
+        return $"{project.Name} ({kind}) {versionLabel}";
+    }
+
+    private static string CreateMagnetLink(TorrentProject project)
+    {
+        string hash = project.InfoHash.Trim();
+        if (hash.Length != 40 || !hash.All(Uri.IsHexDigit))
+            throw new InvalidOperationException($"No valid BitTorrent v1 info hash for {project.Name}.");
+
+        string displayName = Uri.EscapeDataString(FormatPackageDisplayName(project));
+        return $"magnet:?xt=urn:btih:{hash.ToLowerInvariant()}&dn={displayName}";
+    }
+
+    private void OpenMagnetLink_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { Tag: Row row }) return;
+        try
+        {
+            OpenCatalogueLink(CreateMagnetLink(row.Project));
+        }
+        catch (Exception error)
+        {
+            Log("Could not open magnet link: " + error.Message);
+        }
+    }
+
+    private void CopyMagnetLink_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var rows = sender is Button { Tag: Row row } ? new[] { row } : SelectedRows();
+            var links = rows.Select(selected => CreateMagnetLink(selected.Project)).ToArray();
+            System.Windows.Clipboard.SetText(string.Join(Environment.NewLine, links));
+            Log($"Copied {links.Length} magnet link(s) to the clipboard.");
+        }
+        catch (Exception error)
+        {
+            Log("Could not copy magnet links: " + error.Message);
+        }
+    }
+
     private void Window_Loaded(object sender, RoutedEventArgs e) => BeginCatalogueRefresh();
     private void RefreshCatalogue_Click(object sender, RoutedEventArgs e) => BeginCatalogueRefresh();
     private void OpenCatalogueLink(string url)

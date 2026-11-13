@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net48</TargetFramework>
+		<OutputType>Library</OutputType>
+		<UseWindowsForms>true</UseWindowsForms>
+
+		<AssemblyName>FNA.NetStub</AssemblyName>
+		<RootNamespace>Microsoft.Xna.Framework.Net</RootNamespace>
+
+		<Platforms>AnyCPU;x86;x64</Platforms>
+		<PlatformTarget>AnyCPU</PlatformTarget>
+
+		<ImplicitUsings>disable</ImplicitUsings>
+		<Nullable>disable</Nullable>
+		<EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+
+		<GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+		<GenerateTargetFrameworkAttribute>true</GenerateTargetFrameworkAttribute>
+
+		<LangVersion>latest</LangVersion>
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+		<DefineConstants>$(DefineConstants);DEBUG</DefineConstants>
+		<DebugSymbols>true</DebugSymbols>
+		<Optimize>false</Optimize>
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(Configuration)' == 'Release'">
+		<Optimize>true</Optimize>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Compile Include="..\FNA.NetStub\src\Avatar\**\*.cs" />
+		<Compile Include="..\FNA.NetStub\src\GamerServices\**\*.cs" Exclude="..\FNA.NetStub\src\GamerServices\PlatformAssemblyInfo.cs" />
+		<Compile Include="..\FNA.NetStub\src\Net\**\*.cs" />
+		<Compile Include="..\FNA.NetStub\src\Properties\AssemblyInfo.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\FNA\FNA.NetFramework.csproj" />
+	</ItemGroup>
+
+</Project>

@@ -5,7 +5,7 @@ namespace IndieGames.BuildManager.Services;
 public sealed record BackupCleanupEntry(string Root,string Path,bool Directory,long Bytes,int Files,string Fingerprint);
 public static class BackupCleanup
 {
-    static readonly HashSet<string> KnownFolders=new(StringComparer.OrdinalIgnoreCase){".backups",".backup",".xnatofna-backup","shader-repair-backups","font-repair-backups","effect-recovery-backups","audio-conversion-backups","video-conversion-backups"};
+    static readonly HashSet<string> KnownFolders=new(StringComparer.OrdinalIgnoreCase){".backups",".backup",".xnatofna-backup","shader-repair-backups","font-repair-backups","effect-recovery-backups","audio-conversion-backups","video-conversion-backups","source-sync-backups"};
     static bool BackupFile(string name)=>name.EndsWith(".bak",StringComparison.OrdinalIgnoreCase)||name.Contains(".bak.",StringComparison.OrdinalIgnoreCase)||name.Contains(".before-",StringComparison.OrdinalIgnoreCase)||name.EndsWith(".cs.orig",StringComparison.OrdinalIgnoreCase)||name.EndsWith(".csproj.orig",StringComparison.OrdinalIgnoreCase);
     static string Full(string path)=>System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(path));
     static void Validate(string root,string path)

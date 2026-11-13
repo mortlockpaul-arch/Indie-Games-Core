@@ -60,6 +60,44 @@ public sealed class NodeCompiler
         };
     }
 
+    /// <summary>
+    /// Whether HLSL types the value half: built only from half casts, half
+    /// variables, partial precision inputs and literals, which take the other
+    /// operand's type. A variable named but not yet written counts if
+    /// <paramref name="halfVariables"/> holds it.
+    /// </summary>
+    public bool IsHalfValued(HlslTreeNode node, ISet<HlslTreeNode> halfVariables = null)
+    {
+        return IsHalfValued(node, halfVariables, new Dictionary<HlslTreeNode, bool>(ReferenceEqualityComparer.Instance));
+    }
+
+    private bool IsHalfValued(HlslTreeNode node, ISet<HlslTreeNode> halfVariables, Dictionary<HlslTreeNode, bool> known)
+    {
+        if (known.TryGetValue(node, out bool half))
+        {
+            return half;
+        }
+        half = node switch
+        {
+            ConvertOperation cast => cast.TargetType == "half",
+            TempVariableNode variable => variable.IsHalf || halfVariables?.Contains(variable) == true,
+            RegisterInputNode input => IsPartialPrecisionInput(input),
+            ConstantNode => true,
+            Operation or GroupNode => node.Inputs.All(input => IsHalfValued(input, halfVariables, known)),
+            _ => false,
+        };
+        known[node] = half;
+        return half;
+    }
+
+    // An input its signature declares half.
+    public bool IsPartialPrecisionInput(RegisterInputNode input)
+    {
+        return _registers.MethodInputRegisters.FirstOrDefault(d =>
+                d.RegisterKey.Equals(input.RegisterComponentKey.RegisterKey))
+            ?.ResultModifier.HasFlag(ResultModifier.PartialPrecision) == true;
+    }
+
     // The innermost counted loop's variable, which aL refers to; set by the writer.
     public string LoopVariableName { get; set; }
 
@@ -413,6 +451,13 @@ public sealed class NodeCompiler
 
         if (components.Count > 1)
         {
+            // A dot broadcast to several lanes is one dot to fxc, which merges the
+            // copies the templates built one per lane; it is written once.
+            if (components.All(c => c is DotProductOperation)
+                && components.Skip(1).All(c => NodeGrouper.AreNodesEquivalent(c, components[0])))
+            {
+                components = [.. components.Select(_ => components[0])];
+            }
             if (TryCompileVectorByMatrixProduct(components) is string product)
             {
                 return product;
@@ -451,7 +496,8 @@ public sealed class NodeCompiler
             {
                 // A row index is compiled separately, so it bounds the match too.
                 MarkGrouped(components, multiplication.Vector,
-                    multiplication.ElementIndexNode == null ? [] : [multiplication.ElementIndexNode]);
+                    multiplication.ElementIndexNode == null ? [] : [multiplication.ElementIndexNode],
+                    multiplication.BlendNode == null ? [] : [multiplication.BlendNode]);
                 return _matrixMultiplicationCompiler.Compile(multiplication);
             }
             // Dots the multiplication grouper did not take whole have no vector form.
@@ -580,6 +626,11 @@ public sealed class NodeCompiler
             return Compile(group.Inputs, promoteToVectorSize);
         }
 
+        if (first is MatrixBlendNode blend)
+        {
+            return _matrixMultiplicationCompiler.CompileBlend(blend.Terms);
+        }
+
         if (first is PhiNode)
         {
             // StatementFinalizer should have lowered every phi.
@@ -628,8 +679,9 @@ public sealed class NodeCompiler
     private string TryCompileProductWithOne(List<HlslTreeNode> components)
     {
         if (components[0] is not MultiplyOperation
-            || !components.All(IsFloatValued)
-            || !components.All(c => c.Outputs.Any(o => o is AddOperation))
+            // D3D9 arithmetic records no type, and is all float.
+            || !components.All(c => IsFloatValued(c) || c is Operation && _registers.IsShaderModel3OrEarlier)
+            || !components.All(c => c.Outputs.Any(o => o is AddOperation)) && !IsOneProductBesidePassed(components)
             || components.OfType<RegisterInputNode>().FirstOrDefault() is not RegisterInputNode passed)
         {
             return null;
@@ -662,6 +714,17 @@ public sealed class NodeCompiler
             return null;
         }
         return $"{Compile(others, components.Count)} * {Compile(factors, components.Count)}";
+    }
+
+    // Products that would be one mul with a constructor around one operand, but
+    // for the passed-through lanes: `float4(a, b, c, 1) * k`, its 1 a mov fxc
+    // writes either way, where `float4(a * k.x, ..., k.w)` is a mul per lane.
+    private bool IsOneProductBesidePassed(List<HlslTreeNode> components)
+    {
+        List<HlslTreeNode> products = [.. components.Where(c => c is MultiplyOperation)];
+        return products.Count > 1
+            && IsElementwiseAcross(products)
+            && CountUngroupedOperands(products) == 1;
     }
 
     /// <summary>
@@ -801,6 +864,23 @@ public sealed class NodeCompiler
         return components.Any(g => g.Inputs[0] is CompareOperation or MoveConditionalOperation)
             ? $"({condition})"
             : condition;
+    }
+
+    // A full-precision `a - b` of halves tested by a cmp, written `a >= b`: fxc
+    // compiles a comparison at full precision whatever its operands, but
+    // `a - b >= 0` as an add_pp.
+    private string HalfDifferenceCondition(List<HlslTreeNode> components)
+    {
+        List<SubtractOperation> differences = [.. components.Select(g => g.Inputs[0] as SubtractOperation)];
+        if (differences.Any(difference => difference == null || !IsHalfValued(difference)))
+        {
+            return null;
+        }
+        List<HlslTreeNode> minuends = [.. differences.Select(difference => difference.Minuend)];
+        string left = CompileOperand(minuends);
+        string right = CompileOperand(differences.Select(difference => difference.Subtrahend));
+        // The constant on the right, as CompareConstantTemplate puts it.
+        return minuends.All(ConstantMatcher.IsConstant) ? $"{right} <= {left}" : $"{left} >= {right}";
     }
 
     // A permutation that sorts both operands' distinct lanes together, or null if
@@ -1533,7 +1613,8 @@ public sealed class NodeCompiler
                 continue;
             }
             MarkGrouped(rows, multiplication.Vector,
-                multiplication.ElementIndexNode == null ? [] : [multiplication.ElementIndexNode]);
+                multiplication.ElementIndexNode == null ? [] : [multiplication.ElementIndexNode],
+                    multiplication.BlendNode == null ? [] : [multiplication.BlendNode]);
             string swizzle = string.Concat(Enumerable.Range(0, components.Count)
                 .Select(i => "xyzw"[Array.IndexOf(order, i)]));
             return $"{_matrixMultiplicationCompiler.Compile(multiplication)}.{swizzle}";
@@ -1580,6 +1661,11 @@ public sealed class NodeCompiler
                 ? "bool"
             : reinterpretFloats || (_assigningToInteger && !components.Any(IsFloatValued))
                 ? integerType
+            // A float constructor reads a half cast lane at full precision, and fxc
+            // then drops the _pp of the instruction computing it.
+            : components.Any(c => c is ConvertOperation { TargetType: "half" })
+                && components.All(c => IsHalfValued(c))
+                ? "half"
                 : "float";
         var parts = new List<string>();
         for (int g = 0; g < componentGroups.Count; g++)
@@ -1619,6 +1705,12 @@ public sealed class NodeCompiler
             {
                 parts.Add(boolLane);
                 continue;
+            }
+            // A half lane needs no cast to half.
+            if (type == "half")
+            {
+                group = [.. group.Select(c => c is ConvertOperation { TargetType: "half" } cast
+                    && IsHalfValued(cast.Value) ? cast.Value : c)];
             }
             string compiled = Compile(group, group.Count);
             if (reinterpretFloats && IsFloatValued(group[0]))
@@ -1799,7 +1891,7 @@ public sealed class NodeCompiler
     private string CompileDoubleConstant(List<HlslTreeNode> components)
     {
         string[] values = [.. components.Select(c =>
-            ConstantFormatter.Format(((DoubleConstantNode)c).Value))];
+            ConstantFormatter.FormatHlsl(((DoubleConstantNode)c).Value))];
         if (values.All(v => v == values[0]))
         {
             return values[0];
@@ -2363,11 +2455,11 @@ public sealed class NodeCompiler
 
             case CompareOperation _:
                 {
-                    var value1 = CompileCondition(components);
+                    var value1 = HalfDifferenceCondition(components) ?? $"{CompileCondition(components)} >= 0";
                     var value2 = Compile(components.Select(g => g.Inputs[1]), components.Count);
                     var value3 = Compile(components.Select(g => g.Inputs[2]), components.Count);
 
-                    return $"{value1} >= 0 ? {value2} : {value3}";
+                    return $"{value1} ? {value2} : {value3}";
                 }
             case GreaterEqualOperation _:
                 {
@@ -2756,6 +2848,10 @@ public sealed class NodeCompiler
 
     public string CompileRegisterIndexAsElement(HlslTreeNode index, int rows)
     {
+        if (CompileColorIndex(index, rows) is string colorIndex)
+        {
+            return colorIndex;
+        }
         // DXBC shifts where D3D9 multiplies.
         if (index is ShiftLeftOperation shift
             && shift.Inputs[1] is ConstantNode shiftAmount
@@ -2817,6 +2913,51 @@ public sealed class NodeCompiler
         // `(y * 4) & 28 / 4` read `& 7` of the register index, the wrong element.
         string registerIndex = CompileAsInteger([index]);
         return registerIndex.Contains(' ') ? $"({registerIndex}) / {rows}" : $"{registerIndex} / {rows}";
+    }
+
+    /// <summary>
+    /// `D3DCOLORtoUBYTE4(indices).x` for the address `indices.z * 255.001953 * rows`.
+    /// fxc takes the intrinsic for an integer and moves it to a0 as it is; the
+    /// product written out is a float, which it truncates first.
+    /// </summary>
+    private string CompileColorIndex(HlslTreeNode index, int rows)
+    {
+        if (index is not MultiplyOperation multiply)
+        {
+            return null;
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            if (IsColorScale(multiply.Inputs[i], rows)
+                && multiply.Inputs[1 - i] is RegisterInputNode
+                && System.Text.RegularExpressions.Regex.Match(
+                    Compile(multiply.Inputs[1 - i]), @"^(.+)\.([xyzw])$") is { Success: true } lane)
+            {
+                // The intrinsic reads a D3DCOLOR's bgra: x and z trade places.
+                char component = lane.Groups[2].Value[0] switch { 'x' => 'z', 'z' => 'x', char c => c };
+                return $"D3DCOLORtoUBYTE4({lane.Groups[1].Value}).{component}";
+            }
+        }
+        return null;
+    }
+
+    private static bool IsColorScale(HlslTreeNode node, int rows)
+    {
+        return node is ConstantNode { Value: float scale }
+            && Math.Abs(scale - 255.001953f * rows) < 1e-3f * rows;
+    }
+
+    /// <summary>
+    /// An input lane scaled to a register index by D3DCOLORtoUBYTE4, left unnamed:
+    /// a variable would hide it from the subscript that writes it so.
+    /// </summary>
+    public static bool IsColorIndex(HlslTreeNode node)
+    {
+        return node is MultiplyOperation multiply
+            && node.Outputs.Count > 0
+            && node.Outputs.All(reader => reader is RelativeAddressNode or MatrixBlendNode)
+            && Enumerable.Range(0, 2).Any(i => multiply.Inputs[1 - i] is RegisterInputNode
+                && Enumerable.Range(1, 4).Any(rows => IsColorScale(multiply.Inputs[i], rows)));
     }
 
     /// <summary>
@@ -2994,7 +3135,8 @@ public sealed class NodeCompiler
             string swizzle = GetAstSourceSwizzleName(componentsWithIndices,
                 _registers.GetRegisterMaskedLength(arrayKey.RegisterKey),
                 promoteToVectorSize);
-            string index = CompileAsInteger([relativeAddress.Index]);
+            string index = CompileColorIndex(relativeAddress.Index, 1)
+                ?? CompileAsInteger([relativeAddress.Index]);
 
             // A def-defined array is named after its first register.
             if (_registers.FindConstantArray(arrayKey.RegisterKey) is ConstantArray literals)
@@ -3437,6 +3579,35 @@ public sealed class NodeCompiler
             string litSwizzle = GetAstSourceSwizzleName(
                 componentsWithIndices, 4, promoteToVectorSize);
             return $"lit({nDotL}, {nDotH}, {specularPower}){litSwizzle}";
+        }
+
+        // Lanes of a blend no multiplication took: the register, then the lanes.
+        if (first is MatrixRowNode blendRow
+            && components.All(c => c is MatrixRowNode lane
+                && ReferenceEquals(lane.Blend, blendRow.Blend) && lane.Register == blendRow.Register))
+        {
+            string blended = Compile([blendRow.Blend]);
+            string register = blendRow.MatrixType.ParameterClass == ParameterClass.MatrixRows
+                ? (blended.Contains(' ') ? $"({blended})" : blended) + $"[{blendRow.Register}]"
+                : $"transpose({blended})[{blendRow.Register}]";
+            string laneSwizzle = GetAstSourceSwizzleName(componentsWithIndices,
+                blendRow.MatrixType.ParameterClass == ParameterClass.MatrixRows
+                    ? blendRow.MatrixType.Columns
+                    : blendRow.MatrixType.Rows,
+                promoteToVectorSize);
+            return register + laneSwizzle;
+        }
+        // One component across registers: a column major matrix's row, a row
+        // major one's column.
+        if (first is MatrixRowNode crossRow
+            && components.All(c => c is MatrixRowNode lane
+                && ReferenceEquals(lane.Blend, crossRow.Blend) && lane.ComponentIndex == crossRow.ComponentIndex))
+        {
+            string blended = Compile([crossRow.Blend]);
+            string vector = crossRow.MatrixType.ParameterClass == ParameterClass.MatrixRows
+                ? $"transpose({blended})[{crossRow.ComponentIndex}]"
+                : (blended.Contains(' ') ? $"({blended})" : blended) + $"[{crossRow.ComponentIndex}]";
+            return vector + "." + string.Concat(components.Select(c => "xyzw"[((MatrixRowNode)c).Register]));
         }
 
         if (first is MatrixMultiplyOutputNode matrixComponent)

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -69,7 +69,27 @@ public static class OverlayDiagnostics
 public sealed record OverlayMetrics(double Fps,double CpuPercent,long WorkingSet,long ManagedBytes,double? GpuPercent,double? DedicatedGpuBytes,double? SharedGpuBytes)
 {
     public string Summary=>WorkingSet==0?"Collecting performance samples...":$"{Fps:0.0} FPS | CPU app {CpuPercent:0.0}% | RAM {WorkingSet/1048576d:0} MB";
-    public string Gpu=>$"GPU 3D app {(GpuPercent.HasValue?$"{GpuPercent:0.0}%":"unavailable")} | Mem {(DedicatedGpuBytes.HasValue?$"{DedicatedGpuBytes/1048576d:0} MB":"unavailable")} + {(SharedGpuBytes.HasValue?$"{SharedGpuBytes/1048576d:0} MB shared":"shared n/a")}";
+    public string Gpu => FormatGpu("GPU 3D app");
+#if FNA_OVERLAY
+    private static readonly string MiniGpuLabel = GetFnaMiniGpuLabel();
+
+    private static string GetFnaMiniGpuLabel()
+    {
+        var assembly = typeof(Microsoft.Xna.Framework.Game).Assembly;
+        var info = (System.Reflection.AssemblyInformationalVersionAttribute?)Attribute.GetCustomAttribute(
+            assembly, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+        string? version = info?.InformationalVersion.Split('+')[0].Trim();
+        if (string.IsNullOrWhiteSpace(version))
+            version = assembly.GetName().Version?.ToString();
+        return string.IsNullOrWhiteSpace(version) ? "FNA | GPU app" : $"FNA {version} | GPU app";
+    }
+
+    public string MiniGpu => FormatGpu(MiniGpuLabel);
+#else
+    public string MiniGpu => Gpu;
+#endif
+
+    private string FormatGpu(string label) => $"{label} {(GpuPercent.HasValue?$"{GpuPercent:0.0}%":"unavailable")} | Mem {(DedicatedGpuBytes.HasValue?$"{DedicatedGpuBytes/1048576d:0} MB":"unavailable")} + {(SharedGpuBytes.HasValue?$"{SharedGpuBytes/1048576d:0} MB shared":"shared n/a")}";
 }
 
 public sealed class OverlayMetricSampler : IDisposable
@@ -104,8 +124,12 @@ public sealed class OverlayMetricSampler : IDisposable
                 var counters=Volatile.Read(ref gpuLatest);
                 Volatile.Write(ref latest,new OverlayMetrics(drawnFrames/Math.Max(.001,elapsed),Math.Clamp((cpu-lastCpu).TotalSeconds/Math.Max(.001,elapsed)/Environment.ProcessorCount*100,0,100),process.WorkingSet64,GC.GetTotalMemory(false),counters.Usage,counters.Dedicated,counters.Shared));
                 lastTime=now;lastCpu=cpu;
-                string directory=Environment.GetEnvironmentVariable("INDIE_GAME_LOG_DIRECTORY")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"IndieGames.BuildManager","game-logs");
-                var paths=new[]{Environment.GetEnvironmentVariable("INDIE_GAME_LOG_FILE"),Path.Combine(directory,Path.GetFileNameWithoutExtension(Environment.ProcessPath??"UnknownGame")+".log")};
+                string directory=Environment.GetEnvironmentVariable("INDIE_GAME_LOG_DIRECTORY")??Path.Combine(AppContext.BaseDirectory, "logs");
+                // Prefer the log path supplied by Build Manager.
+                string? logPath = Environment.GetEnvironmentVariable("INDIE_GAME_LOG_FILE");
+                if (string.IsNullOrWhiteSpace(logPath))
+                    logPath = Path.Combine(directory, Path.GetFileNameWithoutExtension(Environment.ProcessPath ?? "UnknownGame") + ".log");
+                var paths = File.Exists(logPath) ? new[] { logPath } : Array.Empty<string?>();
                 foreach(string? path in paths.Where(p=>!string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     try

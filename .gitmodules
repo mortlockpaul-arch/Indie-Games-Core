@@ -17,3 +17,15 @@
 [submodule "DigitalRune"]
 	path = DigitalRune
 	url = https://github.com/mortlockpaul-arch/DigitalRune.git
+[submodule "HLSL Decompiler"]
+	path = HlslDecompiler
+	url = https://github.com/AndresTraks/HlslDecompiler.git
+[submodule "HLSLDecompiler"]
+	path = HLSLDecompiler
+	url = https://github.com/etnlgd/HLSLDecompiler.git
+[submodule "HLSLDecompilerDXBC"]
+	path = HLSLDecompiler
+	url = https://github.com/etnlgd/HLSLDecompiler.git
+[submodule "tools/etnlgd-HLSLDecompiler"]
+	path = tools/etnlgd-HLSLDecompiler
+	url = https://github.com/etnlgd/HLSLDecompiler.git

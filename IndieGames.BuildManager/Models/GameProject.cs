@@ -27,5 +27,11 @@ public sealed class GameProject : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new(nameof(StatusDisplay)));
         PropertyChanged?.Invoke(this, new(nameof(Status)));
     }
+    private string _gameLoggerStatus = "Not configured";
+    public string GameLoggerStatus
+    {
+        get => _gameLoggerStatus;
+        set { if (_gameLoggerStatus == value) return; _gameLoggerStatus = value; PropertyChanged?.Invoke(this, new(nameof(GameLoggerStatus))); }
+    }
     public event PropertyChangedEventHandler? PropertyChanged;
 }

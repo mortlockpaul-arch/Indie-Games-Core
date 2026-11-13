@@ -1697,9 +1697,10 @@ public class HlslSimpleWriter : HlslWriter
         if (instruction is D3D9Instruction d3d9)
         {
             RegisterType type = d3d9.GetParamRegisterType(destIndex);
-            // Addr and Texture share a type number: a0 in a vertex shader, tN in a pixel shader.
+            // Addr and Texture share a type number: a0 in a vertex shader, tN in a pixel
+            // shader before ps_3_0, which has no tN (the Xbox 360 translation's a0).
             return type == RegisterType.Temp
-                || (type == RegisterType.Addr && _shader.Type != ShaderType.Pixel);
+                || (type == RegisterType.Addr && (_shader.Type != ShaderType.Pixel || _shader.MajorVersion == 3));
         }
         return instruction is D3D10Instruction d3d10 && d3d10.GetParamRegisterKey(destIndex).IsTempRegister;
     }
@@ -1766,6 +1767,9 @@ public class HlslSimpleWriter : HlslWriter
             case Opcode.Add:
                 WriteLine(GetModifier(instruction), GetDestinationName(instruction),
                     $"{GetSourceName(instruction, 1)} + {GetSourceName(instruction, 2)}");
+                break;
+            case Opcode.Break:
+                WriteLine("break;");
                 break;
             case Opcode.BreakC:
                 // fxc writes an unconditional break as `break_ne c11.y, -c11.y` over def 1.
@@ -1901,11 +1905,15 @@ public class HlslSimpleWriter : HlslWriter
                         new D3D9RegisterKey(RegisterType.ConstInt, loopRegisterNumber));
                     WriteLine("for (int {1} = 0; {1} < {0}; {1}++) {{", count, loopVariable);
                 }
+                else if (intRegister.Value[2] == 1)
+                {
+                    WriteLine("for (int {2} = {0}; {2} < {1}; {2}++) {{",
+                        intRegister.Value[1], intRegister.Value[0], loopVariable);
+                }
                 else
                 {
-                    // D3D loop trip count is independent of aL's increment (which may be zero).
-                    WriteLine("for (int _trip{3} = 0, {4} = {0}; _trip{3} < {1}; _trip{3}++, {4} += {2}) {{",
-                        intRegister.Value[1], intRegister.Value[0], intRegister.Value[2], _loopVariableIndex, loopVariable);
+                    WriteLine("for (int {3} = {0}; {3} < {1}; {3} += {2}) {{",
+                        intRegister.Value[1], intRegister.Value[0], intRegister.Value[2], loopVariable);
                 }
                 indent += "\t";
                 break;
@@ -4007,7 +4015,9 @@ public class HlslSimpleWriter : HlslWriter
 
         string registerName;
         // Addr/Texture told apart by shader type, not opcode: vs_1_1 writes a0 with mov.
-        if (registerKey.Type == RegisterType.Addr && _shader.Type == ShaderType.Vertex)
+        // ps_3_0 has no tN: there it is the Xbox 360 translation's a0.
+        if (registerKey.Type == RegisterType.Addr
+            && (_shader.Type == ShaderType.Vertex || _shader.MajorVersion == 3))
         {
             registerName = "a" + registerKey.Number;
         }
@@ -4624,7 +4634,7 @@ public class HlslSimpleWriter : HlslWriter
             // One double per value computed, at the slot pair the swizzle names.
             byte[] doubleSwizzle = instruction.GetSourceSwizzleComponents(operandIndex);
             string[] doubles = [.. Enumerable.Range(0, instruction.ValueCount)
-                .Select(value => ConstantFormatter.Format(instruction.GetParamDouble(
+                .Select(value => ConstantFormatter.FormatHlsl(instruction.GetParamDouble(
                     operandIndex, doubleSwizzle[instruction.GetValuePair(value) * 2] / 2)))];
             if (doubles.All(d => d == doubles[0]))
             {
@@ -4643,7 +4653,7 @@ public class HlslSimpleWriter : HlslWriter
             {
                 string scalar = isInteger
                     ? instruction.GetParamInt(operandIndex, 0).ToString(_culture)
-                    : ConstantFormatter.Format(registerKey.ImmediateSingle[0]);
+                    : ConstantFormatter.FormatHlsl(registerKey.ImmediateSingle[0]);
                 return asBits ? AsInt(scalar) : scalar;
             }
             byte[] swizzle = instruction.GetSourceSwizzleComponents(operandIndex);
@@ -4652,7 +4662,7 @@ public class HlslSimpleWriter : HlslWriter
             string[] constant = [.. components
                 .Select(s => isInteger
                     ? instruction.GetParamInt(operandIndex, s).ToString(_culture)
-                    : ConstantFormatter.Format(registerKey.ImmediateSingle[s]))];
+                    : ConstantFormatter.FormatHlsl(registerKey.ImmediateSingle[s]))];
             // A vector constructor has a sign of its own, unlike a bare literal.
             string immediateType = isInteger
                 ? (ReadsUnsignedImmediates(instruction) ? "uint" : "int")

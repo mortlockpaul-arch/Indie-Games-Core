@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using Microsoft.Xna.Framework.Content;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -23,6 +24,7 @@ public static class VideoConverterImproved
     public static async Task<List<Result>> ConvertAsync(string content, string ffmpeg, Action<string> log, CancellationToken token)
     {
         var results = new List<Result>();
+        content = NormalizeContentRoot(content);
         if (!Directory.Exists(content)) return results;
         var files = Directory.EnumerateFiles(content, "*", SearchOption.AllDirectories)
             .Where(f => f.EndsWith(".wmv", StringComparison.OrdinalIgnoreCase))
@@ -42,9 +44,24 @@ public static class VideoConverterImproved
             bool exists = File.Exists(output);
             double? sourceFps = await ReadFps(ffmpeg, file, token);
             double? existingFps = exists ? await ReadFps(ffmpeg, output, token) : null;
-            bool unusual = sourceFps >= 120;
-            double? targetFps = unusual ? 30.0 : sourceFps;
+            string xnb = Path.ChangeExtension(file, ".xnb");
+            double? xnbFps = null;
+            if (File.Exists(xnb))
+            {
+                try { xnbFps = ReadVideoXnbFps(xnb); }
+                catch (Exception error) when (error is IOException or InvalidDataException or FormatException or ArgumentException)
+                {
+                    log($"Failed: {relative} — {error.Message}");
+                    results.Add(new("Failed", relative, error.Message));
+                    continue;
+                }
+            }
+            bool unusual = xnbFps is null && sourceFps >= 120;
+            double? fixedFps = xnbFps ?? (unusual ? 30.0 : null);
+            double? targetFps = fixedFps ?? sourceFps;
+            string? fpsFilter = fixedFps?.ToString("G9", CultureInfo.InvariantCulture);
             string expectedStampPrefix = ConversionVersion + "|" + sourceHash + "|";
+            if (xnbFps.HasValue) expectedStampPrefix += "xnb-fps=" + fpsFilter + "|";
             if (exists && File.Exists(stamp))
             {
                 string recorded = await File.ReadAllTextAsync(stamp, token);
@@ -69,13 +86,12 @@ public static class VideoConverterImproved
             try
             {
                 log($"Converting video: {relative}");
-                // Preserve native source fps except for known Xbox WMV 240fps timing anomalies.
-                // A future XNB metadata reader can replace this heuristic.
-                if (unusual) log($"High source frame rate detected ({sourceFps:0.###}); using 30 fps output.");
+                if (xnbFps.HasValue) log($"Using companion XNB frame rate: {xnbFps:0.###} fps.");
+                else if (unusual) log($"High source frame rate detected ({sourceFps:0.###}); using 30 fps output.");
                 var common = new List<string> { "-hide_banner", "-nostdin", "-y", "-fflags", "+genpts", "-i", file,
                     "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "libtheora", "-q:v", "10", "-pix_fmt", "yuv420p" };
-                if (unusual) common.AddRange(new[] { "-vf", "fps=30", "-fps_mode", "cfr" });
-                else common.AddRange(new[] { "-vsync", "vfr" });
+                if (fpsFilter != null) common.AddRange(new[] { "-vf", "fps=" + fpsFilter });
+                else common.AddRange(new[] { "-fps_mode:v", "vfr" });
                 common.AddRange(new[] { "-c:a", "libvorbis", "-q:a", "6", "-max_muxing_queue_size", "4096", "-f", "ogg", temp });
                 var first = await RunWithCode(ffmpeg, common, token);
                 if (first.Code != 0 || !Valid(temp))
@@ -84,8 +100,8 @@ public static class VideoConverterImproved
                     if (File.Exists(temp)) File.Delete(temp);
                     var retry = new List<string> { "-hide_banner", "-nostdin", "-y", "-fflags", "+genpts", "-i", file,
                         "-map", "0:v:0", "-an", "-sn", "-dn", "-c:v", "libtheora", "-q:v", "10", "-pix_fmt", "yuv420p" };
-                    if (unusual) retry.AddRange(new[] { "-vf", "fps=30", "-fps_mode", "cfr" });
-                    else retry.AddRange(new[] { "-vsync", "vfr" });
+                    if (fpsFilter != null) retry.AddRange(new[] { "-vf", "fps=" + fpsFilter });
+                    else retry.AddRange(new[] { "-fps_mode:v", "vfr" });
                     retry.AddRange(new[] { "-f", "ogg", temp });
                     var second = await RunWithCode(ffmpeg, retry, token);
                     if (second.Code != 0 || !Valid(temp)) throw new InvalidOperationException("FFmpeg failed: " + Tail(second.Output));
@@ -137,6 +153,7 @@ public static class VideoConverterImproved
     public static async Task<(int Updated, int Current, int Failed)> DeployAsync(
         string content, string installedGameFolder, Action<string> log, CancellationToken token)
     {
+        content = NormalizeContentRoot(content);
         int updated = 0, current = 0, failed = 0;
         if (!Directory.Exists(installedGameFolder))
         {
@@ -150,6 +167,9 @@ public static class VideoConverterImproved
             string source = Path.ChangeExtension(wmv, ".ogv");
             if (!File.Exists(source)) continue;
             string relative = Path.GetRelativePath(content, source);
+            // Legacy callers may have calculated a Content-prefixed relative path.
+            if (relative.StartsWith("Content" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                relative = relative.Substring("Content".Length + 1);
             string destination = Path.GetFullPath(Path.Combine(installedGameFolder, "Content", relative));
             string allowedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(
                 Path.Combine(installedGameFolder, "Content"))) + Path.DirectorySeparatorChar;
@@ -202,6 +222,102 @@ public static class VideoConverterImproved
             }
         }
         return (updated, current, failed);
+    }
+
+    // Accept either a game folder or its Content folder. Avoid Content\Content
+    // when callers pass the game root rather than the Content root.
+    private static string NormalizeContentRoot(string path)
+    {
+        string root = Path.GetFullPath(path);
+        if (!string.Equals(Path.GetFileName(Path.TrimEndingDirectorySeparator(root)),
+                "Content", StringComparison.OrdinalIgnoreCase))
+        {
+            string nested = Path.Combine(root, "Content");
+            if (Directory.Exists(nested)) root = nested;
+        }
+        return root;
+    }
+
+    private static double ReadVideoXnbFps(string path)
+    {
+        using var file = File.OpenRead(path);
+        using var header = new BinaryReader(file, Encoding.UTF8, leaveOpen: true);
+        if (new string(header.ReadChars(3)) != "XNB")
+            throw new InvalidDataException($"Invalid XNB header: {path}");
+        byte platform = header.ReadByte();
+        byte version = header.ReadByte();
+        byte flags = header.ReadByte();
+        int length = header.ReadInt32();
+        if (version is not (4 or 5) || length != file.Length || length > 1024 * 1024)
+            throw new InvalidDataException($"Invalid video XNB length or version: {path}");
+        if ((flags & 0x40) != 0)
+            throw new InvalidDataException($"LZ4 video XNB is unsupported: {path}");
+
+        using var decoded = new MemoryStream();
+        Stream payload = file;
+        if ((flags & 0x80) != 0)
+        {
+            int decodedLength = header.ReadInt32();
+            if (decodedLength <= 0 || decodedLength > 1024 * 1024)
+                throw new InvalidDataException($"Invalid decompressed video XNB size: {path}");
+            var decoder = new LzxDecoder(16);
+            while (decoded.Length < decodedLength)
+            {
+                int hi = header.ReadByte();
+                int lo = header.ReadByte();
+                int frameSize = 0x8000;
+                int blockSize = (hi << 8) | lo;
+                if (hi == 0xff)
+                {
+                    frameSize = (lo << 8) | header.ReadByte();
+                    blockSize = (header.ReadByte() << 8) | header.ReadByte();
+                }
+                long blockEnd = file.Position + blockSize;
+                if (frameSize == 0 || blockSize == 0 || blockEnd > length ||
+                    decoded.Length + frameSize > decodedLength ||
+                    decoder.Decompress(file, blockSize, decoded, frameSize) != 0)
+                    throw new InvalidDataException($"Invalid LZX video XNB block: {path}");
+                file.Position = blockEnd;
+            }
+            if (decoded.Length != decodedLength)
+                throw new InvalidDataException($"Incomplete video XNB payload: {path}");
+            decoded.Position = 0;
+            payload = decoded;
+        }
+
+        using var reader = new BinaryReader(payload, Encoding.UTF8, leaveOpen: true);
+        int count = reader.Read7BitEncodedInt();
+        if (count is < 1 or > 128)
+            throw new InvalidDataException($"Invalid video XNB reader table: {path}");
+        var readers = new string[count];
+        for (int i = 0; i < count; i++)
+        {
+            readers[i] = reader.ReadString().Split(',')[0];
+            reader.ReadInt32();
+        }
+        reader.Read7BitEncodedInt(); // Shared resource count
+        void ReadType(string name)
+        {
+            int index = reader.Read7BitEncodedInt() - 1;
+            if (index < 0 || index >= readers.Length ||
+                readers[index] != "Microsoft.Xna.Framework.Content." + name)
+                throw new InvalidDataException($"Expected {name} in video XNB: {path}");
+        }
+
+        ReadType("VideoReader");
+        bool xbox = platform == (byte)'x';
+        if (xbox) ReadType("StringReader");
+        reader.ReadString(); // Video file name
+        for (int i = 0; i < 3; i++) // Duration, width, height
+        {
+            if (xbox) ReadType("Int32Reader");
+            reader.ReadInt32();
+        }
+        if (xbox) ReadType("SingleReader");
+        float fps = reader.ReadSingle();
+        if (!float.IsFinite(fps) || fps <= 0)
+            throw new InvalidDataException($"Invalid frame rate in video XNB: {path}");
+        return fps;
     }
 
     private static async Task<double?> ReadFps(string ffmpeg, string file, CancellationToken token)

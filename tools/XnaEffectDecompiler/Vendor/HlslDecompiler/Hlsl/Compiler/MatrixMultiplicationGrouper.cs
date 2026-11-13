@@ -117,7 +117,7 @@ public class MatrixMultiplicationGrouper
         IList<HlslTreeNode> firstMatrixRow = TryGetMatrixRow(firstDot, firstDot, 0);
         if (firstMatrixRow == null)
         {
-            return null;
+            return TryGetBlendedMultiplicationGroup(components);
         }
 
         IList<HlslTreeNode> vector = firstDot.X.Inputs == firstMatrixRow
@@ -179,6 +179,209 @@ public class MatrixMultiplicationGrouper
             MatrixTypeInfo = rowMatrix.MatrixType,
             FirstRowRegister = GetRegisterOffset(matrix, firstMatrixRow[0]),
         };
+    }
+
+    /// <summary>
+    /// A vector times a blend of matrices, `mul(v, A * w1 + B * w2)`: dots of the
+    /// vector with one blend (see IdiomRecovery), each along a register (components
+    /// from x), the registers consecutive; or each across the registers, one
+    /// component of each, the components consecutive - the other orientation, as
+    /// `mul(M, v)` or a row major `mul(v, M)` reads it.
+    /// </summary>
+    private static MatrixMultiplicationContext TryGetBlendedMultiplicationGroup(IList<HlslTreeNode> components)
+    {
+        if (components.Count < 2 || components.Any(c => c is not DotProductOperation))
+        {
+            return null;
+        }
+        BlendLine first = null;
+        for (int i = 0; i < components.Count; i++)
+        {
+            if (BlendLineOf((DotProductOperation)components[i]) is not BlendLine line
+                || line.Index != i
+                || first != null && (line.Row.Count != first.Row.Count
+                    || line.AlongRegister != first.AlongRegister
+                    || !ReferenceEquals(line.Blend, first.Blend)
+                    || !NodeGrouper.AreNodesEquivalent(line.Vector, first.Vector)))
+            {
+                return null;
+            }
+            first ??= line;
+        }
+        ShaderTypeInfo type = ((MatrixRowNode)first.Row[0]).MatrixType;
+        bool matrixByVector = !first.AlongRegister;
+        // As MatrixMultiplicationCompiler reads the counts.
+        bool byVector = type.ParameterClass == ParameterClass.MatrixRows ? !matrixByVector : matrixByVector;
+        int rows = byVector ? components.Count : first.Row.Count;
+        int columns = byVector ? first.Row.Count : components.Count;
+        if (rows > type.Rows || columns > type.Columns)
+        {
+            return null;
+        }
+        return new MatrixMultiplicationContext([.. first.Vector], null, matrixByVector,
+            components.Count, first.Row.Count)
+        {
+            MatrixTypeInfo = type,
+            BlendNode = first.Blend,
+        };
+    }
+
+    // A dot of the vector with a line of a blend: along register Index, or across
+    // the registers at component Index.
+    private sealed record BlendLine(IList<HlslTreeNode> Row, IList<HlslTreeNode> Vector,
+        HlslTreeNode Blend, bool AlongRegister, int Index);
+
+    private static BlendLine BlendLineOf(DotProductOperation dot)
+    {
+        foreach ((IList<HlslTreeNode> row, IList<HlslTreeNode> vector) in
+            new[] { (dot.X.Inputs, dot.Y.Inputs), (dot.Y.Inputs, dot.X.Inputs) })
+        {
+            if (row.Count == 0 || row[0] is not MatrixRowNode head
+                || row.Any(node => node is not MatrixRowNode lane || !ReferenceEquals(lane.Blend, head.Blend)))
+            {
+                continue;
+            }
+            List<MatrixRowNode> lanes = [.. row.Cast<MatrixRowNode>()];
+            if (lanes.Select((lane, i) => lane.Register == head.Register && lane.ComponentIndex == i).All(fits => fits))
+            {
+                return new BlendLine(row, vector, head.Blend, true, head.Register);
+            }
+            if (lanes.Select((lane, i) => lane.ComponentIndex == head.ComponentIndex && lane.Register == i).All(fits => fits))
+            {
+                return new BlendLine(row, vector, head.Blend, false, head.ComponentIndex);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// A dot operand whose lanes are a weighted sum of matrix reads, as fxc blends
+    /// skinning bones: `A[r].c * w1 + w2 * B[r].c` per lane. Null unless every term
+    /// reads one whole matrix (or array element), with one weight across the lanes,
+    /// and every term's lane reads the same register and component.
+    /// </summary>
+    public BlendedLanes TryGetBlendedLanes(DotProductOperation dot)
+    {
+        foreach (IList<HlslTreeNode> row in new[] { dot.X.Inputs, dot.Y.Inputs })
+        {
+            List<List<(HlslTreeNode Read, HlslTreeNode Weight)>> lanes = [.. row.Select(BlendTerms)];
+            if (lanes.Any(lane => lane == null || lane.Count != lanes[0].Count) || lanes[0].Count < 2)
+            {
+                continue;
+            }
+            List<(MatrixMultiplicationContext Matrix, HlslTreeNode Weight)> terms = [];
+            int[] registers = null;
+            for (int m = 0; m < lanes[0].Count; m++)
+            {
+                HlslTreeNode[] reads = [.. lanes.Select(lane => lane[m].Read)];
+                HlslTreeNode weight = lanes[0][m].Weight;
+                RowMatrix matrix = GetRowMatrix(reads[0]);
+                if (lanes.Any(lane => !NodeGrouper.AreNodesEquivalent(lane[m].Weight, weight))
+                    || reads.Any(read => GetRowMatrix(read).Declaration != matrix.Declaration
+                        || GetElementIndex(matrix.Declaration, read) != GetElementIndex(matrix.Declaration, reads[0])
+                        || !AreSameIndex(RowIndex(read), RowIndex(reads[0]))))
+                {
+                    terms = null;
+                    break;
+                }
+                int registersPerElement = System.Math.Max(matrix.Declaration.RegistersPerElement, 1);
+                int[] termRegisters = [.. reads.Select(read =>
+                    GetRegisterOffset(matrix.Declaration, read) % registersPerElement)];
+                // Lane j reads the register and component every other term's does.
+                if (registers != null && !termRegisters.SequenceEqual(registers)
+                    || reads.Select((read, j) => RowKey(read).ComponentIndex
+                        != RowKey(lanes[j][0].Read).ComponentIndex).Any(differs => differs))
+                {
+                    terms = null;
+                    break;
+                }
+                registers = termRegisters;
+                ShaderTypeInfo type = matrix.MatrixType;
+                if (terms.Count > 0 && (type.Rows != terms[0].Matrix.MatrixTypeInfo.Rows
+                    || type.Columns != terms[0].Matrix.MatrixTypeInfo.Columns
+                    || type.ParameterClass != terms[0].Matrix.MatrixTypeInfo.ParameterClass))
+                {
+                    terms = null;
+                    break;
+                }
+                terms.Add((new MatrixMultiplicationContext([], matrix.Declaration, false,
+                    type.Rows, type.Columns)
+                {
+                    ElementIndex = GetElementIndex(matrix.Declaration, reads[0]),
+                    ElementIndexNode = RowIndex(reads[0]),
+                    ElementIndexCountsElements = reads[0] is RelativeAddressNode { IndexCountsElements: true },
+                    MatrixTypeInfo = type,
+                }, weight));
+            }
+            if (terms == null)
+            {
+                continue;
+            }
+            // fxc nests the mads in an order of its own; weights that are lanes of
+            // one input read better, and come back the same, in lane order.
+            if (terms.All(term => term.Weight is RegisterInputNode weight
+                && weight.RegisterComponentKey.RegisterKey.Equals(
+                    ((RegisterInputNode)terms[0].Weight).RegisterComponentKey.RegisterKey)))
+            {
+                terms = [.. terms.OrderBy(term => ((RegisterInputNode)term.Weight).RegisterComponentKey.ComponentIndex)];
+            }
+            int[] components = [.. lanes.Select(lane => RowKey(lane[0].Read).ComponentIndex)];
+            if (registers.Zip(components).Distinct().Count() != components.Length)
+            {
+                continue;
+            }
+            return new BlendedLanes(row, terms, registers, components);
+        }
+        return null;
+    }
+
+    // Matrix reads times weights, summed: `A * w1 + w2 * B`, as mul, mad and add.
+    private List<(HlslTreeNode Read, HlslTreeNode Weight)> BlendTerms(HlslTreeNode lane)
+    {
+        switch (lane)
+        {
+            case MultiplyOperation multiply:
+                return BlendTerm(multiply.Factor1, multiply.Factor2) is { } term ? [term] : null;
+            case MultiplyAddOperation multiplyAdd:
+                if (BlendTerm(multiplyAdd.Factor1, multiplyAdd.Factor2) is not { } product
+                    || BlendTerms(multiplyAdd.Addend) is not { } rest)
+                {
+                    return null;
+                }
+                return [product, .. rest];
+            case AddOperation add:
+                if (BlendTerms(add.Addend1) is not { } left || BlendTerms(add.Addend2) is not { } right)
+                {
+                    return null;
+                }
+                return [.. left, .. right];
+            default:
+                return null;
+        }
+    }
+
+    private (HlslTreeNode Read, HlslTreeNode Weight)? BlendTerm(HlslTreeNode a, HlslTreeNode b)
+    {
+        if (IsMatrixRead(a) && !IsMatrixRead(b))
+        {
+            return (a, b);
+        }
+        if (IsMatrixRead(b) && !IsMatrixRead(a))
+        {
+            return (b, a);
+        }
+        return null;
+    }
+
+    // A register of a declared matrix (or array of them), not of a struct's.
+    private bool IsMatrixRead(HlslTreeNode node)
+    {
+        return IsRow(node) && GetRowMatrix(node) is RowMatrix { MemberPath: null, Declaration.TypeInfo.Rows: > 1 };
+    }
+
+    private static bool AreSameIndex(HlslTreeNode a, HlslTreeNode b)
+    {
+        return a == null ? b == null : b != null && NodeGrouper.AreNodesEquivalent(a, b);
     }
 
     /// <summary>
@@ -429,7 +632,12 @@ public class MatrixMultiplicationGrouper
         IList<HlslTreeNode> rowB = TryGetMatrixRow(b, b, 0);
         if (rowA == null || rowB == null)
         {
-            return false;
+            return rowA == null && rowB == null
+                && BlendLineOf(a) is BlendLine lineA
+                && BlendLineOf(b) is BlendLine lineB
+                && ReferenceEquals(lineA.Blend, lineB.Blend)
+                && lineA.AlongRegister == lineB.AlongRegister
+                && NodeGrouper.AreNodesEquivalent(lineA.Vector, lineB.Vector);
         }
         RowMatrix matrixA = GetRowMatrix(rowA[0]);
         RowMatrix matrixB = GetRowMatrix(rowB[0]);
@@ -451,6 +659,10 @@ public class MatrixMultiplicationGrouper
     /// </summary>
     public int? MatrixRowRegister(DotProductOperation dot)
     {
+        if (BlendLineOf(dot) is BlendLine line)
+        {
+            return line.Index;
+        }
         IList<HlslTreeNode> row = TryGetMatrixRow(dot, dot, 0);
         if (row == null)
         {
@@ -587,7 +799,18 @@ public class MatrixMultiplicationContext
     // struct whose array the run-time index subscripts.
     public int FirstRowRegister { get; init; }
     public ShaderTypeInfo MatrixTypeInfo { get; init; }
+    // A blend of matrices, `A * w1 + B * w2`, in place of the one matrix: a
+    // MatrixBlendNode, or the variable naming made of it. MatrixDeclaration is null.
+    public HlslTreeNode BlendNode { get; init; }
     public bool IsMatrixByVector { get; }
     public int MatrixRowCount { get; }
     public int MatrixColumnCount { get; }
 }
+
+/// <summary>
+/// A dot operand that is a blend of matrices: the lanes, the terms (each matrix with
+/// its weight), and the register and component each lane reads.
+/// </summary>
+public sealed record BlendedLanes(IList<HlslTreeNode> Lanes,
+    IReadOnlyList<(MatrixMultiplicationContext Matrix, HlslTreeNode Weight)> Terms,
+    int[] Registers, int[] Components);

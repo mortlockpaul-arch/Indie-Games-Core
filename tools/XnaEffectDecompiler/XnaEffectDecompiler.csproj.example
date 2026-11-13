@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- FNA provides the LZX decoder for XNB extraction. Adjust this path if your
+         layout differs; do not add Microsoft's legacy XNA references. -->
+    <ProjectReference Include="..\..\FNA\FNA.Core.csproj" />
+    <ProjectReference Include="..\..\external\HlslDecompiler\HlslDecompiler.csproj" />
+  </ItemGroup>
+</Project>

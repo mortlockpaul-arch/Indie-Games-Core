@@ -29,6 +29,10 @@ public class InstructionParser
     private readonly HashSet<HlslTreeNode> _doubleValues =
         new(ReferenceEqualityComparer.Instance);
 
+    // The phis that join an if's branches, so a loop the join enters can tell
+    // them from a loop's own phis (SeedLoopHeaderPhis).
+    private readonly HashSet<HlslTreeNode> _ifJoins = HlslTreeNode.NewNodeSet();
+
     /// <summary>
     /// Components holding a double's high word (the double is keyed one below).
     /// </summary>
@@ -1239,7 +1243,10 @@ public class InstructionParser
     {
         foreach (RegisterComponentKey key in ScanLoopBodyDestinations())
         {
-            if (loop.Outputs.TryGetValue(key, out HlslTreeNode preLoopValue) && preLoopValue is not PhiNode)
+            // A loop's own phis (an enclosing header, a loop's exit) carry the value
+            // already. An if's join entering the loop is carried like any value.
+            if (loop.Outputs.TryGetValue(key, out HlslTreeNode preLoopValue)
+                && (preLoopValue is not PhiNode || _ifJoins.Contains(preLoopValue)))
             {
                 loop.Outputs[key] = new PhiNode(preLoopValue);
             }
@@ -1321,7 +1328,11 @@ public class InstructionParser
         ConstantIntRegister countRegister = _registerState.FindConstantIntRegister(loopRegisterNumber);
         // From a defi, else the x of a uniform iN.
         uint? repeatCount = countRegister?[0];
-        var loop = new LoopStatement(repeatCount, ActiveOutputs) { HasLoopCounter = hasLoopCounter };
+        var loop = new LoopStatement(repeatCount, ActiveOutputs)
+        {
+            HasLoopCounter = hasLoopCounter,
+            HasLoopAttribute = instruction is D3D9Instruction { HasFlowAttribute: true },
+        };
         if (repeatCount == null)
         {
             loop.RepeatCountNode = new RegisterInputNode(
@@ -1847,7 +1858,7 @@ public class InstructionParser
 
     private void InsertIfStatement(D3D9Instruction instruction)
     {
-        var ifStatement = new IfStatement(GetInputs(instruction, 0), ActiveOutputs);
+        var ifStatement = new IfStatement(GetInputs(instruction, 0), ActiveOutputs) { HasBranchAttribute = instruction.HasFlowAttribute };
 
         InsertStatement(ifStatement);
     }
@@ -1858,7 +1869,7 @@ public class InstructionParser
             .Select(i => GetInputs(instruction, i))
             .Select(inputs => new ComparisonNode(inputs[0], inputs[1], instruction.Comparison))
             .ToArray();
-        var ifStatement = new IfStatement(comparison, ActiveOutputs);
+        var ifStatement = new IfStatement(comparison, ActiveOutputs) { HasBranchAttribute = instruction.HasFlowAttribute };
 
         InsertStatement(ifStatement);
     }
@@ -1891,7 +1902,7 @@ public class InstructionParser
                 {
                     continue;
                 }
-                ifStatement.Outputs[registerComponent] = new PhiNode(trueNode, falseNode);
+                ifStatement.Outputs[registerComponent] = NewIfJoin(trueNode, falseNode);
             }
             else if (ifStatement.Outputs.TryGetValue(registerComponent, out var parentNode))
             {
@@ -1899,7 +1910,7 @@ public class InstructionParser
                 {
                     continue;
                 }
-                ifStatement.Outputs[registerComponent] = new PhiNode(trueNode, parentNode);
+                ifStatement.Outputs[registerComponent] = NewIfJoin(trueNode, parentNode);
             }
             else
             {
@@ -1923,7 +1934,7 @@ public class InstructionParser
                     {
                         continue;
                     }
-                    ifStatement.Outputs[registerComponent] = new PhiNode(falseNode, parentNode);
+                    ifStatement.Outputs[registerComponent] = NewIfJoin(falseNode, parentNode);
                 }
                 else
                 {
@@ -1931,6 +1942,13 @@ public class InstructionParser
                 }
             }
         }
+    }
+
+    private PhiNode NewIfJoin(HlslTreeNode a, HlslTreeNode b)
+    {
+        var join = new PhiNode(a, b);
+        _ifJoins.Add(join);
+        return join;
     }
 
     private static IDictionary<RegisterComponentKey, HlslTreeNode> BranchOutputs(
@@ -1972,7 +1990,18 @@ public class InstructionParser
             // value there is stale.
             return new DoubleBitsNode(pairedDouble, 1);
         }
-        return ActiveOutputs[registerComponent];
+        if (!ActiveOutputs.TryGetValue(registerComponent, out HlslTreeNode output))
+        {
+            if (registerComponent.RegisterKey.IsTempRegister)
+            {
+                // A read before any write has no defined value; it reads as
+                // zero, the cleared-register reading fxc and the reference
+                // rasterizer agree on.
+                return new ConstantNode(0.0f);
+            }
+            throw new InvalidOperationException($"No value for {registerComponent}");
+        }
+        return output;
     }
 
     private void SetActiveOutput(RegisterComponentKey registerComponent, HlslTreeNode value)

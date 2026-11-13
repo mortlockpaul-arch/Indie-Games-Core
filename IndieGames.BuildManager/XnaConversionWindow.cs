@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,6 +22,25 @@ public sealed class XnaConversionWindow : Window
         if (Directory.Exists(storage.LegacyFnaRuntime))
             runtime.Text = storage.LegacyFnaRuntime;
 
+        string? detectedRuntime = runtime.Text;
+        void DetectRuntime()
+        {
+            string exe = executable.Text.Trim();
+            if (!File.Exists(exe)) return;
+            if (runtime.Text.Length != 0 && !string.Equals(runtime.Text, detectedRuntime, StringComparison.OrdinalIgnoreCase))
+                return; // Respect a manually entered or browsed runtime.
+            detectedRuntime = FindCompatibleLegacyRuntime(exe);
+            runtime.Text = detectedRuntime ?? "";
+        }
+
+        DetectRuntime();
+        executable.LostKeyboardFocus += (_, _) => DetectRuntime();
+        executable.TextChanged += (_, _) =>
+        {
+            // A file selected by Browse is ready to check immediately.
+            if (!executable.IsKeyboardFocusWithin) DetectRuntime();
+        };
+
         var panel=new DockPanel{Margin=new Thickness(20)};Content=panel;
         var top=new StackPanel();DockPanel.SetDock(top,Dock.Top);panel.Children.Add(top);
         top.Children.Add(new TextBlock{Text="Convert Compiled XNA Game",FontSize=23,FontWeight=FontWeights.SemiBold});
@@ -40,7 +59,7 @@ public sealed class XnaConversionWindow : Window
             status.Text = !hasExecutable
                 ? "Choose the original EXE. Build Manager fills it in when the selected project has one matching executable."
                 : !hasRuntime
-                    ? "Choose a legacy .NET Framework FNA runtime. Build Manager remembers it after conversion."
+                    ? "No compatible legacy FNA runtime found. Browse to a legacy .NET Framework FNA folder or set LEGACY_FNA_RUNTIME."
                     : "Ready to check compatibility or convert. A successful conversion enables Run converted game.";
         }
 
@@ -105,5 +124,61 @@ public sealed class XnaConversionWindow : Window
         top.Children.Add(new TextBlock{Text="Includes original binary backups, SHA-256 inventory, conversion.log and conversion-report.json. Content stays unchanged; audio, video and shaders may need separate repairs. A successful conversion still needs a launch test.",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(3,10,3,12),Foreground=Brushes.LightSteelBlue});
         panel.Children.Add(report);Closing+=(_,e)=>{if(work!=null){work.Cancel();e.Cancel=true;Log("Cancelling conversion; close again after it finishes.");}};
     }
+    private string? FindCompatibleLegacyRuntime(string exe)
+    {
+        string? core = string.IsNullOrWhiteSpace(storage.Solution)
+            ? null : Path.GetDirectoryName(Path.GetFullPath(storage.Solution));
+        var roots = new List<string>
+        {
+            Path.Combine(AppContext.BaseDirectory, "LegacyFnaRuntime"),
+            Path.Combine(AppContext.BaseDirectory, "runtimes", "legacy-fna")
+        };
+        if (core != null)
+        {
+            roots.Add(Path.Combine(core, "LegacyFnaRuntime"));
+            roots.Add(Path.Combine(core, "runtimes", "legacy-fna"));
+            roots.Add(Path.Combine(core, "artifacts", "legacy-fna"));
+            roots.Add(Path.Combine(core, "FNA", "bin"));
+        }
+
+        var children = new EnumerationOptions
+        {
+            RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 5,
+            AttributesToSkip = FileAttributes.ReparsePoint
+        };
+        var candidates = new List<string?>
+        {
+            storage.LegacyFnaRuntime,
+            Environment.GetEnvironmentVariable("LEGACY_FNA_RUNTIME"),
+            Path.GetDirectoryName(exe),
+            AppContext.BaseDirectory
+        };
+        foreach (string root in roots)
+        {
+            if (!Directory.Exists(root)) continue;
+            try
+            {
+                candidates.AddRange(Directory.EnumerateFiles(root, "FNA.dll", children)
+                    .Select(Path.GetDirectoryName).OrderBy(path => path, StringComparer.OrdinalIgnoreCase));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        foreach (string? folder in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (string.IsNullOrWhiteSpace(folder)) continue;
+            string fullPath;
+            try { fullPath = Path.GetFullPath(folder); }
+            catch (ArgumentException) { continue; }
+            catch (NotSupportedException) { continue; }
+            if (!File.Exists(Path.Combine(fullPath, "FNA.dll")) ||
+                !File.Exists(Path.Combine(fullPath, "SDL2.dll"))) continue;
+            if (XnaBinaryConversion.Check(exe, fullPath).Compatible)
+                return fullPath;
+        }
+        return null;
+    }
+
     void Log(string message){if(!Dispatcher.CheckAccess()){Dispatcher.InvokeAsync(()=>Log(message));return;}report.AppendText(message+Environment.NewLine);report.ScrollToEnd();}
 }

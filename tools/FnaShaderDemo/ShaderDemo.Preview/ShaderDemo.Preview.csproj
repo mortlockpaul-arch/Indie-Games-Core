@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+	<PropertyGroup><OutputType>Exe</OutputType>
+<TargetFramework>net8.0-windows</TargetFramework><Nullable>enable</Nullable>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<PlatformTarget>x64</PlatformTarget>
+</PropertyGroup><ItemGroup><ProjectReference Include="..\..\..\FNA\FNA.Core.csproj"/></ItemGroup>
+
+
+
+	<PropertyGroup>
+		<FnaContentsRoot>$(MSBuildThisFileDirectory)..\..\..\FNA.Contents\</FnaContentsRoot>
+		<FnaNativePlatform Condition="'$(PlatformTarget)' == 'x86'">x86</FnaNativePlatform>
+		<FnaNativePlatform Condition="'$(FnaNativePlatform)' == ''">x64</FnaNativePlatform>
+	</PropertyGroup>
+
+	<Target Name="CopyFnaContentsNativeLibraries"
+			AfterTargets="Build">
+
+		<ItemGroup>
+			<FnaNativeDll Include="$(FnaContentsRoot)$(FnaNativePlatform)\**\*.dll" />
+		</ItemGroup>
+
+		<Warning
+			Condition="'@(FnaNativeDll)' == ''"
+			Text="No native DLLs found in FNA.Contents\$(FnaNativePlatform)" />
+
+		<Copy
+			SourceFiles="@(FnaNativeDll)"
+			DestinationFolder="$(TargetDir)"
+			SkipUnchangedFiles="true"
+			Condition="'@(FnaNativeDll)' != ''" />
+
+		<Message
+			Importance="high"
+			Text="Copied FNA native libraries for $(FnaNativePlatform)" />
+	</Target>
+
+
+</Project>

@@ -32,7 +32,7 @@ public sealed class TorrentCatalogue
     public int Version { get; init; } = 1;
     public List<TorrentProject> Projects { get; init; } = [];
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
-    public const int MaximumCatalogueBytes = 8 * 1024 * 1024;
+    public const int MaximumCatalogueBytes = 32 * 1024 * 1024;
 
     public static async Task<TorrentCatalogue> LoadAsync(string location, CancellationToken token)
     {
@@ -55,7 +55,7 @@ public sealed class TorrentCatalogue
 
     public static async Task<TorrentCatalogue> ParseAsync(byte[] bytes, CancellationToken token)
     {
-        if (bytes.Length > MaximumCatalogueBytes) throw new InvalidDataException("Catalogue exceeds 8 MB.");
+        if (bytes.Length > MaximumCatalogueBytes) throw new InvalidDataException($"Catalogue exceeds {MaximumCatalogueBytes / (1024 * 1024)} MiB.");
         var catalogue = JsonSerializer.Deserialize<TorrentCatalogue>(bytes, JsonOptions) ?? throw new InvalidDataException("Empty catalogue.");
         if (catalogue.Version != 1 || catalogue.Projects == null || catalogue.Projects.Count > 1000)
             throw new InvalidDataException("Unsupported catalogue version or project count.");
@@ -74,7 +74,7 @@ public sealed class TorrentCatalogue
         byte[] buffer = new byte[81920]; int read;
         while ((read = await input.ReadAsync(buffer, token)) != 0)
         {
-            if (output.Length + read > MaximumCatalogueBytes) throw new InvalidDataException("Catalogue exceeds 8 MB.");
+            if (output.Length + read > MaximumCatalogueBytes) throw new InvalidDataException($"Catalogue exceeds {MaximumCatalogueBytes / (1024 * 1024)} MiB.");
             await output.WriteAsync(buffer.AsMemory(0, read), token);
         }
     }
@@ -82,7 +82,7 @@ public sealed class TorrentCatalogue
     public async Task SaveAsync(string path, CancellationToken token)
     {
         byte[] json = JsonSerializer.SerializeToUtf8Bytes(this, JsonOptions);
-        if (json.Length > MaximumCatalogueBytes) throw new InvalidDataException("Catalogue exceeds 8 MB.");
+        if (json.Length > MaximumCatalogueBytes) throw new InvalidDataException($"Catalogue exceeds {MaximumCatalogueBytes / (1024 * 1024)} MiB.");
         string full = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         string temporary = full + ".tmp-" + Guid.NewGuid().ToString("N");
@@ -90,18 +90,49 @@ public sealed class TorrentCatalogue
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
+    internal static string CreatePackageName(string name, string packageKind, string? packageVersion)
+    {
+        string title = CleanFileNamePart(name, 100);
+        string deviceName = title.Split('.', 2)[0].TrimEnd().ToUpperInvariant();
+        if (deviceName is "CON" or "PRN" or "AUX" or "NUL" ||
+            (deviceName.Length == 4 && (deviceName.StartsWith("COM", StringComparison.Ordinal) ||
+                deviceName.StartsWith("LPT", StringComparison.Ordinal)) && "0123456789¹²³".Contains(deviceName[3])))
+            title = "_" + title;
+        if (title.Length == 0) title = "Untitled";
+        string kind = packageKind == "Game" ? "game" : "source";
+        string version = CleanFileNamePart(packageVersion ?? "", 128);
+        string versionLabel = version.Length == 0 ? "version unknown"
+            : version.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? version : $"v{version}";
+        return $"{title} ({kind}) {versionLabel}.zip";
+    }
+
+    private static string CleanFileNamePart(string value, int maxLength)
+    {
+        const string invalidCharacters = "<>:\"/\\|?*";
+        string cleaned = new(value.Trim().Select(character =>
+            char.IsControl(character) || invalidCharacters.Contains(character) ? '_' : character).ToArray());
+        if (cleaned.Length > maxLength)
+        {
+            int length = char.IsHighSurrogate(cleaned[maxLength - 1]) ? maxLength - 1 : maxLength;
+            cleaned = cleaned[..length];
+        }
+        return cleaned.TrimEnd(' ', '.');
+    }
+
     public static async Task<Torrent> ValidateAsync(TorrentProject project)
     {
-        if (project.PackageVersion is null || project.PackageVersion.Length > 128 || project.PackageVersion.Any(char.IsControl))
-            throw new InvalidDataException("Invalid package version.");
         if (project == null || project.PackageKind is not ("Source" or "Game") || !Guid.TryParseExact(project.Id, "N", out _) || string.IsNullOrWhiteSpace(project.Name) || project.Name.Length > 200)
             throw new InvalidDataException("Invalid project identity.");
+        if (project.PackageVersion is null || project.PackageVersion.Length > 128 || project.PackageVersion.Any(char.IsControl))
+            throw new InvalidDataException("Invalid package version.");
         ValidateIcon(project.IconBase64);
         if (!string.IsNullOrEmpty(project.ContentSha256) && (project.ContentSha256.Length != 64 || !project.ContentSha256.All(Uri.IsHexDigit)))
             throw new InvalidDataException("Invalid snapshot content hash.");
         ProjectBundle.ValidateSegment(project.FolderName);
         if (project.FolderName.StartsWith('.')) throw new InvalidDataException("Project folder cannot start with a dot.");
-        if (project.PackageName != project.Id + ".zip" || project.PackageBytes <= 0 || project.PackageBytes > 101L * 1024 * 1024 * 1024 || project.UnpackedBytes < 0 ||
+        string versionedPackageName = CreatePackageName(project.Name, project.PackageKind, project.PackageVersion);
+        if ((project.PackageName != project.Id + ".zip" && project.PackageName != versionedPackageName) ||
+            project.PackageBytes <= 0 || project.PackageBytes > 101L * 1024 * 1024 * 1024 || project.UnpackedBytes < 0 ||
             project.UnpackedBytes > 100L * 1024 * 1024 * 1024 || project.FileCount is < 1 or > 100000)
             throw new InvalidDataException("Invalid package name, size or file count.");
         if (string.IsNullOrEmpty(project.Sha256) || project.Sha256.Length != 64 || !project.Sha256.All(Uri.IsHexDigit) || string.IsNullOrEmpty(project.InfoHash) || project.InfoHash.Length != 40 || !project.InfoHash.All(Uri.IsHexDigit))

@@ -1,4 +1,4 @@
-using IndieGames.BuildManager.Services;
+﻿using IndieGames.BuildManager.Services;
 using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
@@ -15,13 +15,13 @@ public sealed class ProjectCleanupWindow : Window
     private readonly ProgressBar _scanProgress = new() { Height=8, Maximum=1, Margin=new Thickness(4) };
     private readonly Button _scan = new() { Content="Scan archive" };
     private readonly Button _apply = new() { Content="Apply previewed cleanup", IsEnabled=false };
-    private readonly Button _export = new() { Content="Export report…", IsEnabled=false };
+    private readonly Button _export = new() { Content="Export reportâ€¦", IsEnabled=false };
     private readonly Button _cancel = new() { Content="Cancel", IsEnabled=false };
     private readonly TextBox _search = new() { MinWidth=260, Margin=new Thickness(4) };
     private readonly ComboBox _filter = new() { ItemsSource=new[] { "All", "Disable", "Delete backup", "Keep", "Review", "Failed" }, SelectedIndex=0, Margin=new Thickness(4) };
-    private readonly DataGrid _backupGrid = new() { AutoGenerateColumns=false, IsReadOnly=true, CanUserAddRows=false };
+    private readonly DataGrid _backupGrid = new() { AutoGenerateColumns=false, IsReadOnly=true, CanUserAddRows=false, SelectionMode=DataGridSelectionMode.Extended };
     private readonly Button _backupPreview = new() { Content="Preview all backups" };
-    private readonly Button _backupDelete = new() { Content="Permanently delete previewed backups", IsEnabled=false };
+    private readonly Button _backupDelete = new() { Content="Permanently delete selected backups", IsEnabled=false };
     private readonly TextBlock _backupStatus = new() { Text="No backups scanned.", Margin=new Thickness(4), TextWrapping=TextWrapping.Wrap };
     private IReadOnlyList<BackupCleanupEntry> _backupEntries = Array.Empty<BackupCleanupEntry>();
     private bool _backupBusy;
@@ -52,7 +52,7 @@ public sealed class ProjectCleanupWindow : Window
         var backupHeader = new StackPanel();
         DockPanel.SetDock(backupHeader,Dock.Top);
         backupPanel.Children.Add(backupHeader);
-        backupHeader.Children.Add(new TextBlock { Text="Preview recognized backup folders and loose .bak / .before-* files. Deletion is permanent, not sent to the Recycle Bin. Linked or changed paths are refused by the cleanup service.", TextWrapping=TextWrapping.Wrap, Margin=new Thickness(4,4,4,8) });
+        backupHeader.Children.Add(new TextBlock { Text="Preview recognized backup folders and loose .bak / .before-* files. Select rows before deletion. Deletion is permanent, not sent to the Recycle Bin. Linked or changed paths are refused by the cleanup service.", TextWrapping=TextWrapping.Wrap, Margin=new Thickness(4,4,4,8) });
         var backupButtons = new WrapPanel();
         backupHeader.Children.Add(backupButtons);
         foreach (var button in new[] { _backupPreview, _backupDelete }) { button.Margin=new Thickness(4); button.Padding=new Thickness(10,6,10,6); backupButtons.Children.Add(button); }
@@ -73,7 +73,7 @@ public sealed class ProjectCleanupWindow : Window
             var dialog = new SaveFileDialog { Filter="CSV report (*.csv)|*.csv", FileName="game-project-cleanup.csv" };
             if (dialog.ShowDialog(this) == true) { try { ArchiveProjectCleanup.Export(_plan,dialog.FileName); _progress.Text="Report saved: " + dialog.FileName; } catch (Exception e) { MessageBox.Show(this,e.Message,Title); } }
         };
-        Closing += (_,e) => { if (_backupBusy) { e.Cancel=true; _backupStatus.Text="Wait for the backup operation to finish before closing."; return; } if (_cts != null) { e.Cancel=true; _cts.Cancel(); _progress.Text="Cancelling… Close this window when the operation stops."; } };
+        Closing += (_,e) => { if (_backupBusy) { e.Cancel=true; _backupStatus.Text="Wait for the backup operation to finish before closing."; return; } if (_cts != null) { e.Cancel=true; _cts.Cancel(); _progress.Text="Cancellingâ€¦ Close this window when the operation stops."; } };
     }
 
     private void BackupBusy(bool busy)
@@ -92,7 +92,7 @@ public sealed class ProjectCleanupWindow : Window
         _backupEntries=Array.Empty<BackupCleanupEntry>();
         _backupDeleteAttempted=false;
         _backupGrid.ItemsSource=null;
-        _backupStatus.Text="Scanning backups…";
+        _backupStatus.Text="Scanning backupsâ€¦";
         try
         {
             var found=await Task.Run(()=>BackupCleanup.Preview(_archive));
@@ -107,8 +107,9 @@ public sealed class ProjectCleanupWindow : Window
     private async Task DeleteBackups()
     {
         if(_backupEntries.Count==0 || _backupDeleteAttempted) return;
-        var selected=_backupEntries;
-        if(MessageBox.Show(this,$"Permanently delete {selected.Count:N0} previewed backup items ({selected.Sum(e=>e.Bytes)/1048576d:N1} MiB)?\n\nThis cannot be undone. No Recycle Bin. Changed or linked paths will be refused.","Confirm backup cleanup",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes) return;
+        var selected=_backupGrid.SelectedItems.Cast<BackupCleanupEntry>().ToArray();
+        if (selected.Length == 0) { MessageBox.Show(this,"Select the backup rows you want to delete first.",Title,MessageBoxButton.OK,MessageBoxImage.Information); return; }
+        if(MessageBox.Show(this,$"Permanently delete {selected.Length:N0} previewed backup items ({selected.Sum(e=>e.Bytes)/1048576d:N1} MiB)?\n\nThis cannot be undone. No Recycle Bin. Changed or linked paths will be refused.","Confirm backup cleanup",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes) return;
         _backupDeleteAttempted=true;
         BackupBusy(true);
         int completed=0, deletedFiles=0;
@@ -152,8 +153,8 @@ public sealed class ProjectCleanupWindow : Window
     }
     private void Summary()
     {
-        _summary.Text = _plan == null ? "No report." : string.Join(" · ",_plan.Rows.GroupBy(r=>r.Action).Select(g=>$"{g.Count():N0} {g.Key}"))
-            + $" · {_plan.Rows.Count(r=>r.Status == "Applied"):N0} applied · {_plan.Rows.Count(r=>r.Status.StartsWith("Failed:")):N0} failed";
+        _summary.Text = _plan == null ? "No report." : string.Join(" Â· ",_plan.Rows.GroupBy(r=>r.Action).Select(g=>$"{g.Count():N0} {g.Key}"))
+            + $" Â· {_plan.Rows.Count(r=>r.Status == "Applied"):N0} applied Â· {_plan.Rows.Count(r=>r.Status.StartsWith("Failed:")):N0} failed";
     }
     private void Busy(bool busy)
     {
@@ -164,7 +165,7 @@ public sealed class ProjectCleanupWindow : Window
     }
     private async Task Scan()
     {
-        _cts=new(); _plan=null; _grid.ItemsSource=null; Busy(true); _summary.Text="Scanning archive…";
+        _cts=new(); _plan=null; _grid.ItemsSource=null; Busy(true); _summary.Text="Scanning archiveâ€¦";
         var token=_cts.Token;
         // Throttle directory updates on large archives.
         long last=0;
@@ -191,3 +192,4 @@ public sealed class ProjectCleanupWindow : Window
         }
     }
 }
+

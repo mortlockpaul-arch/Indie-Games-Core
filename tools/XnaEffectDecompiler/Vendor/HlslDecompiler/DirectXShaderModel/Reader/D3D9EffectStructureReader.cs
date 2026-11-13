@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -16,7 +15,6 @@ internal sealed class D3D9EffectStructureReader
 {
     private readonly byte[] _data;
     private int _position;
-    private bool _bigEndian;
     private D3D9EffectObject[] _objects;
 
     private D3D9EffectStructureReader(byte[] data)
@@ -24,10 +22,10 @@ internal sealed class D3D9EffectStructureReader
         _data = data;
     }
 
-    public static D3D9Effect Read(byte[] file, bool bigEndian = false)
+    public static D3D9Effect Read(byte[] file)
     {
-        int structuredOffset = (int)(bigEndian ? BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(4)) : BitConverter.ToUInt32(file, 4));
-        var reader = new D3D9EffectStructureReader(file[8..]) { _position = structuredOffset, _bigEndian = bigEndian };
+        int structuredOffset = (int)BitConverter.ToUInt32(file, 4);
+        var reader = new D3D9EffectStructureReader(file[8..]) { _position = structuredOffset };
         return reader.Read();
     }
 
@@ -183,7 +181,6 @@ internal sealed class D3D9EffectStructureReader
         {
             int size = type.ElementSize * elements;
             data = _data[valueOffset..(valueOffset + size)];
-            if (_bigEndian) for (int j = 0; j < data.Length; j += 4) Array.Reverse(data, j, 4);
         }
         else if (type.IsSampler)
         {
@@ -199,7 +196,7 @@ internal sealed class D3D9EffectStructureReader
         {
             for (int i = 0; i < elements; i++)
             {
-                objects.Add(_objects[(int)Word(valueOffset + i * 4)]);
+                objects.Add(_objects[(int)BitConverter.ToUInt32(_data, valueOffset + i * 4)]);
             }
         }
 
@@ -267,7 +264,7 @@ internal sealed class D3D9EffectStructureReader
     // Length (terminator included), then characters.
     private string ReadName(int offset)
     {
-        int size = (int)Word(offset);
+        int size = (int)BitConverter.ToUInt32(_data, offset);
         return size == 0 ? null : NullTerminated(_data, offset + 4, size);
     }
 
@@ -286,8 +283,6 @@ internal sealed class D3D9EffectStructureReader
         return data;
     }
 
-    private uint Word(int offset) => _bigEndian ? BinaryPrimitives.ReadUInt32BigEndian(_data.AsSpan(offset)) : BitConverter.ToUInt32(_data, offset);
-
     private uint ReadUInt32()
     {
         return ReadUInt32At(ref _position);
@@ -295,7 +290,7 @@ internal sealed class D3D9EffectStructureReader
 
     private uint ReadUInt32At(ref int position)
     {
-        uint value = Word(position);
+        uint value = BitConverter.ToUInt32(_data, position);
         position += 4;
         return value;
     }

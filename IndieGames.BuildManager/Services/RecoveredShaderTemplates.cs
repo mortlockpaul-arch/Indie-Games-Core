@@ -7,6 +7,25 @@ internal static class RecoveredShaderTemplates
     internal sealed record Template(string AssetName, string ResourceName);
     internal static readonly Dictionary<string, Template> All = new(StringComparer.OrdinalIgnoreCase)
     {
+        ["8F151C7A0A1BAA149663C002E5AC8A00D2B2F3F1E7C7D7AE3698DA3A437555C7|MaskEffect"] = new("MaskEffect", "TwentyGames.MaskEffect"),
+
+        // Experimental Twenty Games Astro Pods shader.
+        ["BDFB193B85441DCF461335961212D103E2308F0FB5278C2330F5FFFC9B018949|ScreenEffect"] = new("ScreenEffect", "TwentyGames.ScreenEffect"),
+        ["02771D598E009FAD05560F75128FD098941E365E1B3B9685CB61470686067D54|Warp"] = new("Warp", "TwentyGames.ForeverWars.Warp"),
+        ["252F9884E0C00E312F0ACA0FBC4678377A53A5044F007A79E02CA63314CF29D0|diminishEffect"] = new("diminishEffect", "TwentyGames.ForeverWars.diminishEffect"),
+        ["C712FD27648D6B9F29A63A18B37EF6349963F2F1430CD55C6AEA3FB2EE10F79C|blueEffect"] = new("blueEffect", "TwentyGames.ForeverWars.blueEffect"),
+        ["22F249EA82260D91E2717F7CF5BB54389CCBE77B49838E2CFD9146A7FF142FE5|maskEffect"] = new("maskEffect", "TwentyGames.ForeverWars.maskEffect"),
+        ["D83DBA50E5CDB1C5E9FE641372785B3F556D13F7ACC91BB655F09239D6CB7AB7|borderShader"] = new("borderShader", "TwentyGames.ForeverWars.borderShader"),
+        ["3FDAF9A87C8EB7F912064C4D4FF2EC76C6EB64EFE864D2E64F74E8814F19360D|gateShader"] = new("gateShader", "TwentyGames.ForeverWars.gateShader"),
+        ["B10580A49710DEE0C324EB3DBD53EA66D1A1896AF5B1065D1FF32A6544146F06|ScreenEffect"] = new("ScreenEffect", "TwentyGames.FruitsScreenEffect"),
+        ["4591E4D32578F34659AE44D81CF096D54B7BD3606020B73A79A33E6BCADE0AD2|InnerGlow"] = new("InnerGlow", "TwentyGames.InnerGlow"),
+        // Experimental Twenty Games Zombie shaders.
+        ["8BEF99B34A667AC17F500820EF2EEAA4D906A265C9009774A9962BB7EB040922|LineEffect"] = new("LineEffect", "TwentyGames.LineEffect"),
+        ["E40819616095942827A81A2EE756E5C342499F687BF281E21E1DE0AD32464A3D|DecalManagerEffect"] = new("DecalManagerEffect", "TwentyGames.DecalManagerEffect"),
+        ["04DF19C5C242F0F1204C24B9C6B85DF69D299CF60A92314D1125E4B3FD1BD393|FinalPassEffect"] = new("FinalPassEffect", "TwentyGames.FinalPassEffect"),
+        ["8C6A0DC349D0530A0A0E7AB641265FA73874ABD7B47F99BCDA456F285E90079A|WaveNumberEffect"] = new("WaveNumberEffect", "TwentyGames.WaveNumberEffect"),
+        ["9CA17C17F94F5FDB8C4532E4D91F4D457801AE2B155052FE6704A8C7C045EAC9|ShadowHelper2DEffect"] = new("ShadowHelper2DEffect", "TwentyGames.ShadowHelper2DEffect"),
+
         ["09D2833C6E513485393C9344940DB66EBCD6F25D2E9C7106D30B5B8F3386E9F4|InstancedModel"] = new("InstancedModel", "PixelArt.InstancedModel"),
         ["6F91484E2692DE16431FDD73EA6539C69F7BAA15FA476589F0A83E4B272B59D9|armShader"] = new("armShader", "DeadKings.armShader"),
         ["3EF1795385E9E66AFE155DFBDE095B5659F206ED9E50D21BB6D2E51B54E51059|blurShader"] = new("blurShader", "DeadKings.blurShader"),
@@ -44,5 +63,8 @@ internal static class RecoveredShaderTemplates
         ["4B1455FB12200128B4636AFC0428C96634C6634EE0450601B18611C7D33D8963|WaterReflection3"] = new("WaterReflection3", "AdamantAnts.WaterReflection3"),
         ["8E8A4E5D918C7AC67D6408AD279A5AFAF7436CFFC79F10FA219EF1FB2B546146|WaterReflection6"] = new("WaterReflection6", "AdamantAnts.WaterReflection6"),
         ["BB19CC849DA07BD2A5E7BCCDF00E1C1F33A18E6B0F558489B0C14B1FD21B0007|WaterReflection7"] = new("WaterReflection7", "AdamantAnts.WaterReflection7"),
+        // Experimental compatibility reconstruction; original visual math unverified.
+        ["AB8A31DE7FA8BAFCCDBB5365AA1035AF699A4C103023CF9FF2DE7C1ECCE717C7|GridShader"] = new("GridShader", "TwentyGames.GridShader"),
+        ["5816DF6243F41D5908288904D0AAB56884E08811BB2B3640E5FFA86B04ED0AC5|LineEffect"] = new("LineEffect", "TwentyGames.LineEffect"),
     };
 }

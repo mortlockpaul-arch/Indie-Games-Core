@@ -163,16 +163,10 @@ public static class GameOverlayInstaller
         var update=game.Members.OfType<MethodDeclarationSyntax>().SingleOrDefault(m=>m.Identifier.ValueText=="Update"&&m.Modifiers.Any(SyntaxKind.OverrideKeyword));
         var draw=game.Members.OfType<MethodDeclarationSyntax>().SingleOrDefault(m=>m.Identifier.ValueText=="Draw"&&m.Modifiers.Any(SyntaxKind.OverrideKeyword));
         if(ctors.Length!=1 || ctors[0].Body==null || managers.Length!=1 || update?.Body==null || draw?.Body==null || update.ParameterList.Parameters.Count!=1 || draw.ParameterList.Parameters.Count!=1 || game.Modifiers.Any(SyntaxKind.PartialKeyword) || game.TypeParameterList!=null)return new("Skipped","Requires one complete non-generic Game class, one constructor/graphics manager, and Update/Draw method bodies. This host needs a manual adapter.");
-        if(game.DescendantTokens().Any(t=>t.ValueText==Field || t.IsKind(SyntaxKind.IdentifierToken)&&t.ValueText.StartsWith("__overlay",StringComparison.Ordinal)) || ctors[0].Body!.DescendantNodes().OfType<ReturnStatementSyntax>().Any())return new("Skipped","Constructor return paths or conflicting overlay identifiers require manual integration.");
-        // Early exits in Draw are supported only when they are ordinary return;
-        // statements directly in the method's control flow, not nested functions.
-        var drawReturns=draw.Body.DescendantNodes().OfType<ReturnStatementSyntax>().ToArray();
-        if(drawReturns.Any(r=>r.Expression!=null || r.Ancestors().TakeWhile(a=>a!=draw.Body).Any(a=>a is AnonymousFunctionExpressionSyntax or LocalFunctionStatementSyntax or FinallyClauseSyntax)))
-            return new("Skipped","Complex Draw return paths require manual integration.");
+        if(game.DescendantTokens().Any(t=>t.ValueText==Field || t.IsKind(SyntaxKind.IdentifierToken)&&t.ValueText.StartsWith("__overlay",StringComparison.Ordinal)) || draw.Body.DescendantNodes().OfType<ReturnStatementSyntax>().Any() || ctors[0].Body!.DescendantNodes().OfType<ReturnStatementSyntax>().Any())return new("Skipped","Custom return paths or conflicting overlay identifiers require manual integration.");
         string manager=managers[0].Identifier.Text;
         bool knownCanvasHost=Property("AssemblyName")=="Manic Miner 360"&&game.Identifier.ValueText=="Game1" || Property("AssemblyName")=="Jet Set Willy 360"&&game.Identifier.ValueText=="ZXGame";
         bool canvas=knownCanvasHost && source.Text.Contains("ZxSpectrum",StringComparison.Ordinal) && game.Members.OfType<FieldDeclarationSyntax>().Any(f=>f.Declaration.Variables.Any(v=>v.Identifier.ValueText=="Settings"));
-        if(canvas && drawReturns.Length>0)return new("Skipped","Canvas hosts with early Draw returns need a dedicated canvas adapter.");
         if(canvas && game.DescendantTokens().Any(t=>t.ValueText=="__buildManagerCanvas"))return new("Skipped","A canvas identifier already exists; manual review is required.");
         bool initialized=ctors[0].Body!.Statements.OfType<ExpressionStatementSyntax>().Any(s=>s.Expression is AssignmentExpressionSyntax a && (a.Left.ToString()==manager || a.Left.ToString()=="this."+manager) && a.Right is ObjectCreationExpressionSyntax n && Simple(n.Type)=="GraphicsDeviceManager");
         if(!initialized)return new("Skipped","Could not verify graphics-manager initialization; source was left unchanged.");
@@ -205,12 +199,6 @@ public static class GameOverlayInstaller
             else if(unload==null)changes.Add(new(new TextSpan(game.CloseBraceToken.SpanStart,0),"\n\tprotected override void UnloadContent() { __buildManagerCanvas?.Dispose(); base.UnloadContent(); }\n"));
             else return new("Skipped","Custom content disposal requires manual canvas integration.");
         }
-        // The normal base.Draw call is moved to the end of Draw. Each earlier
-        // return must also invoke it so overlay components remain visible on
-        // menu and other early-exit screens (ABC Fun's menu path, for example).
-        // Preserve the original return and surrounding game logic.
-        string drawTime=draw.ParameterList.Parameters[0].Identifier.Text;
-        changes.AddRange(drawReturns.Select(r=>new TextChange(new TextSpan(r.SpanStart,0),$"base.Draw({drawTime}); ")));
         changes.AddRange(baseDraw.Select(c=>new TextChange(c.Parent!.Span,"")));
         string edited=SourceText.From(source.Text).WithChanges(changes).ToString();
         if(CSharpSyntaxTree.ParseText(edited,new CSharpParseOptions(LanguageVersion.Preview)).GetDiagnostics().Any(d=>d.Severity==DiagnosticSeverity.Error))return new("Skipped","Generated hooks failed syntax validation; source was left unchanged.");

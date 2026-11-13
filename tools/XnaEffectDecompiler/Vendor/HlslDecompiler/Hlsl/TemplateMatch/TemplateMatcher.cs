@@ -90,6 +90,9 @@ public class TemplateMatcher
 
             // Before the intrinsics, which match sign, step etc. by these comparisons.
             NodeStage("Comparisons and selects",
+                new SetComparisonConstantTemplate(),
+                new SetComparisonSelectedTemplate(),
+                new SetComparisonTestedTemplate(),
                 new CompareConstantTemplate(),
                 new CompareNegativeWithZeroTemplate(),
                 new CompareAbsoluteWithZeroTemplate(),
@@ -108,6 +111,7 @@ public class TemplateMatcher
                 new SignTemplate(),
                 new FloorTemplate(),
                 new TruncateTemplate(),
+                new SignedFloorTruncateTemplate(),
                 new GuardedReciprocalTemplate(),
                 new PowerTemplate(),
                 new NaturalExponentialTemplate(),
@@ -152,6 +156,20 @@ public class TemplateMatcher
     public bool CanGroupComponents(HlslTreeNode a, HlslTreeNode b, bool allowMatrixColumn)
     {
         return _nodeGrouper.CanGroupComponents(a, b, allowMatrixColumn);
+    }
+
+    public bool MayBeMatrixRows(params HlslTreeNode[] components)
+    {
+        return _nodeGrouper.MayBeMatrixRows(components);
+    }
+
+    /// <summary>
+    /// Dots that no other grouper claims: not matrix rows, and the cross and
+    /// normalize groupers take products, not dots.
+    /// </summary>
+    public bool AreFreeDots(params HlslTreeNode[] components)
+    {
+        return _nodeGrouper.AreFreeDots(components);
     }
 
     public bool SharesMatrixColumnOrRow(HlslTreeNode x, HlslTreeNode y)

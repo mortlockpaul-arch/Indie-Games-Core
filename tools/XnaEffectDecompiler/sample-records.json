@@ -1,0 +1,132 @@
+[
+  {
+    "source": "B68E6E17846CF8C0304B461B485F093A0C65CC20070B96F79A938DEBABEDF130.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 2184,
+    "recordStart": 2176,
+    "recordLength": 79,
+    "recordEnd": 2255,
+    "profileOffset": 2248,
+    "sha256": "dc80948b00f7e6eb2a29a02a56207d25c8c4fa2102bb2b3e0dcdd8dd559f7a58"
+  },
+  {
+    "source": "B68E6E17846CF8C0304B461B485F093A0C65CC20070B96F79A938DEBABEDF130.xbox-effect(1).bin",
+    "profile": "vs_3_0",
+    "signatureOffset": 2440,
+    "recordStart": 2432,
+    "recordLength": 631,
+    "recordEnd": 3063,
+    "profileOffset": 3056,
+    "sha256": "d9bfd4b0776149967f706a3035819d49a2d98ab3fc421f06ea245a9630550797"
+  },
+  {
+    "source": "83931DFFC01B710493D014E66AC449CB471D22A257AB3CD41973369EF50DB8F5.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 1936,
+    "recordStart": 1928,
+    "recordLength": 647,
+    "recordEnd": 2575,
+    "profileOffset": 2568,
+    "sha256": "574c95da741ce68f0794bf3230b060ef882da3592993e83108b0d680c58eb1f6"
+  },
+  {
+    "source": "83931DFFC01B710493D014E66AC449CB471D22A257AB3CD41973369EF50DB8F5.xbox-effect(1).bin",
+    "profile": "vs_3_0",
+    "signatureOffset": 3184,
+    "recordStart": 3176,
+    "recordLength": 198,
+    "recordEnd": 3374,
+    "profileOffset": 3367,
+    "sha256": "d81cf0517c2eacb92eec0df32f0ea3184ba2be653acfd80c6d338b56f63f0ae6"
+  },
+  {
+    "source": "49FFF7435B7B58F3A39C68E639799A44BD43E1DFA58E1977551AFF782E9BBE97.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 2368,
+    "recordStart": 2360,
+    "recordLength": 559,
+    "recordEnd": 2919,
+    "profileOffset": 2912,
+    "sha256": "c3f689304c9f12bade9d8aeaf108ec53e34ed38effc07838a2846d0a8a976a42"
+  },
+  {
+    "source": "49FFF7435B7B58F3A39C68E639799A44BD43E1DFA58E1977551AFF782E9BBE97.xbox-effect(1).bin",
+    "profile": "vs_3_0",
+    "signatureOffset": 3516,
+    "recordStart": 3508,
+    "recordLength": 346,
+    "recordEnd": 3854,
+    "profileOffset": 3847,
+    "sha256": "2ba50cd40c9eb56a59e834937d7f80f573d0d0340ceb2142fc7c3e779bf37db7"
+  },
+  {
+    "source": "3C5888796D598F0BC7FFFA44F65886BEED80278A12110F542B291A5C0A00A29E.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 5852,
+    "recordStart": 5844,
+    "recordLength": 459,
+    "recordEnd": 6303,
+    "profileOffset": 6296,
+    "sha256": "6d0786f44a2afc2079cac4679d206fc0e61e6dfacecd4bab77efcde1b310ffb0"
+  },
+  {
+    "source": "3C5888796D598F0BC7FFFA44F65886BEED80278A12110F542B291A5C0A00A29E.xbox-effect(1).bin",
+    "profile": "vs_3_0",
+    "signatureOffset": 6804,
+    "recordStart": 6796,
+    "recordLength": 4186,
+    "recordEnd": 10982,
+    "profileOffset": 10975,
+    "sha256": "7dad97165d992b6516fdd73c7d3db223bac6aee37b4b898a1af2835e171f8fdb"
+  },
+  {
+    "source": "72FAC7E1D80DC7DB5831E2EF1582B84B6404E835FEE0B95329A5237E7097E998.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 872,
+    "recordStart": 864,
+    "recordLength": 403,
+    "recordEnd": 1267,
+    "profileOffset": 1260,
+    "sha256": "b80dd9e70f7f359527beae37fb83e7401b3cf83aad8f091a17bcbff5637ebc77"
+  },
+  {
+    "source": "FC9EFEE92F942CA2C891830B6EADB3C889828988B2794AB43CA4A89C25304BEB.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 668,
+    "recordStart": 660,
+    "recordLength": 83,
+    "recordEnd": 743,
+    "profileOffset": 736,
+    "sha256": "5eda9b8e65eac4018ceb71341f71fc908f71f2e89266151859dfb53e61ceab96"
+  },
+  {
+    "source": "FC9EFEE92F942CA2C891830B6EADB3C889828988B2794AB43CA4A89C25304BEB.xbox-effect(1).bin",
+    "profile": "vs_3_0",
+    "signatureOffset": 1064,
+    "recordStart": 1056,
+    "recordLength": 139,
+    "recordEnd": 1195,
+    "profileOffset": 1188,
+    "sha256": "0a4e2349fe96099e68d274ee29756b8f081a1c10236ad18aac371edc4c3ae7b7"
+  },
+  {
+    "source": "F924DFDACC460FD5ECDCFBF65D25D2E9D739B6BB8BFCBACB2403694CCF00C311.xbox-effect(1).bin",
+    "profile": "ps_3_0",
+    "signatureOffset": 1700,
+    "recordStart": 1692,
+    "recordLength": 483,
+    "recordEnd": 2175,
+    "profileOffset": 2168,
+    "sha256": "1a50a8de54f97b10e203aae9422b6a79f7eb54c1c8bd8735d707b89c4f9e233d"
+  },
+  {
+    "source": "F924DFDACC460FD5ECDCFBF65D25D2E9D739B6BB8BFCBACB2403694CCF00C311.xbox-effect(1).bin",
+    "profile": "vs_3_0",
+    "signatureOffset": 2832,
+    "recordStart": 2824,
+    "recordLength": 198,
+    "recordEnd": 3022,
+    "profileOffset": 3015,
+    "sha256": "d81cf0517c2eacb92eec0df32f0ea3184ba2be653acfd80c6d338b56f63f0ae6"
+  }
+]

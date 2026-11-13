@@ -10,6 +10,77 @@
   <IntermediateOutputPath>$(BaseIntermediateOutputPath)$(Configuration)\$(Platform)\$(TargetFramework)\$(RuntimeIdentifier)\</IntermediateOutputPath>
  </PropertyGroup>
 
+ <!-- Register patched XNA dependencies as ordinary assembly references BEFORE RAR.
+      ResolveAssemblyReferences then owns ReferencePath, copy-local and deps.json.
+      Never append these assemblies directly to ReferencePath. -->
+ <PropertyGroup>
+  <BuildManagerAutoPatchXna Condition="'$(BuildManagerAutoPatchXna)' == ''">true</BuildManagerAutoPatchXna>
+  <_BMSourceOwnedManifest>$(BuildManagerCache)\xna-redirect\manifests\$(_BuildManagerProjectKey)-$(Configuration)-$(Platform)-source-owned.txt</_BMSourceOwnedManifest>
+  <_BMPatchManifest>$(BuildManagerCache)\xna-redirect\manifests\$(_BuildManagerProjectKey)-$(Configuration)-$(Platform).txt</_BMPatchManifest>
+ </PropertyGroup>
+ <Target Name="BuildManagerPatchXnaBeforeCompile"
+         BeforeTargets="ResolveReferences;ResolveAssemblyReferences"
+         Condition="'$(BuildManagerAutoPatchXna)' == 'true' and '$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(IsCrossTargetingBuild)' != 'true' and '$(BuildManagerCache)' != ''">
+  <Error Condition="!Exists('$(MSBuildThisFileDirectory)BuildManager.PatchXnaDependencies.ps1')" Text="Build Manager prebuild patch script missing alongside BuildManager.Layout.targets" />
+  <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)BuildManager.PatchXnaDependencies.ps1&quot; -GameRoot &quot;$(MSBuildProjectDirectory)&quot; -CacheRoot &quot;$(BuildManagerCache)&quot; -Manifest &quot;$(_BMPatchManifest)&quot; -Architecture &quot;$(Platform)&quot; -Configuration &quot;$(Configuration)&quot; -ExclusionsManifest &quot;$(_BMSourceOwnedManifest)&quot;" />
+  <Error Condition="!Exists('$(_BMPatchManifest)')" Text="XNA patch manifest was not generated: $(_BMPatchManifest)" />
+  <Error Condition="!Exists('$(_BMSourceOwnedManifest)')" Text="Source-owned DLL manifest was not generated: $(_BMSourceOwnedManifest)" />
+  <ReadLinesFromFile File="$(_BMSourceOwnedManifest)">
+   <Output TaskParameter="Lines" ItemName="_BMSourceOwnedNames" />
+  </ReadLinesFromFile>
+  <ItemGroup Condition="'@(_BMSourceOwnedNames)' != ''">
+   <Reference Remove="@(Reference)" Condition="$([System.String]::Copy(';@(_BMSourceOwnedNames);').Contains(';%(Reference.Filename);'))" />
+  </ItemGroup>
+  <Message Importance="high" Text="[XNA source recovery] Excluded duplicate DLL references: @(_BMSourceOwnedNames, ', ')" Condition="'@(_BMSourceOwnedNames)' != ''" />
+  <ReadLinesFromFile File="$(_BMPatchManifest)">
+   <Output TaskParameter="Lines" ItemName="_BMManifestDllPaths" />
+  </ReadLinesFromFile>
+  <!-- Project-owned assemblies must never be reintroduced from a stale patched manifest. -->
+  <ItemGroup Condition="'@(_BMSourceOwnedNames)' != ''">
+   <_BMManifestDllPaths Remove="@(_BMManifestDllPaths)"
+     Condition="$([System.String]::Copy(';@(_BMSourceOwnedNames);').Contains(';%(Filename);'))" />
+  </ItemGroup>
+  <RemoveDuplicates Inputs="@(_BMManifestDllPaths)">
+   <Output TaskParameter="Filtered" ItemName="_BMPatchedDllPaths" />
+  </RemoveDuplicates>
+  <!-- Per-game exclusions for DLLs whose classes are already compiled from source.
+       Semicolon-delimited assembly names, without .dll. -->
+  <ItemGroup Condition="'$(BuildManagerExcludePatchedXnaAssemblies)' != ''">
+   <_BMPatchedDllPaths Remove="@(_BMPatchedDllPaths)"
+      Condition="$([System.String]::Copy(';$(BuildManagerExcludePatchedXnaAssemblies);').Contains(';%(_BMPatchedDllPaths.Filename);'))" />
+  </ItemGroup>
+  <Message Importance="high" Text="[XNA source-owned exclusions] $(BuildManagerExcludePatchedXnaAssemblies)" Condition="'$(BuildManagerExcludePatchedXnaAssemblies)' != ''" />
+  <ItemGroup>
+   <_BMPatchedNames Include="@(_BMPatchedDllPaths->'%(Filename)')" />
+   <!-- Remove any original or previous patched reference with the same assembly name. -->
+   <Reference Remove="@(Reference)" Condition="'@(_BMPatchedNames)' != '' and $([System.String]::Copy(';@(_BMPatchedNames);').Contains(';%(Reference.Filename);'))" />
+   <!-- HintPath is the canonical cached patched assembly; RAR resolves it once. -->
+   <Reference Include="@(_BMPatchedDllPaths)">
+    <HintPath>%(Identity)</HintPath>
+    <Private>true</Private>
+    <SpecificVersion>false</SpecificVersion>
+   </Reference>
+   <Compile Remove="$(MSBuildProjectDirectory)\FarseerPhysics-DebugView-Decompiled.cs" />
+   <Compile Remove="FarseerPhysics-DebugView-Decompiled.cs" />
+  </ItemGroup>
+  <Message Importance="high" Text="[XNA RAR inputs] @(_BMPatchedDllPaths, ', ')" Condition="'@(_BMPatchedDllPaths)' != ''" />
+ </Target>
+
+ <!-- Diagnostics only: never mutate ReferencePath after RAR has resolved it. -->
+ <Target Name="BuildManagerReportPatchedCompilerReferences"
+         BeforeTargets="CoreCompile"
+         DependsOnTargets="BuildManagerPatchXnaBeforeCompile"
+         Condition="'$(BuildManagerAutoPatchXna)' == 'true' and '$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(IsCrossTargetingBuild)' != 'true'">
+  <Message Importance="high" Text="[XNA compiler references] @(ReferencePath->'%(FullPath)', ', ')" Condition="'@(_BMPatchedDllPaths)' != ''" />
+ </Target>
+
+ <!-- Ensure patched compiler references are deployed with the playable game. -->
+ <Target Name="BuildManagerDeployPatchedXna" AfterTargets="Build" DependsOnTargets="BuildManagerPatchXnaBeforeCompile"
+         Condition="'$(BuildManagerAutoPatchXna)' == 'true' and '$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(BuildManagerGameOutput)' != '' and '$(IsCrossTargetingBuild)' != 'true'">
+  <MakeDir Directories="$(BuildManagerGameOutput)" Condition="'@(_BMPatchedDllPaths)' != ''" />
+  <Copy SourceFiles="@(_BMPatchedDllPaths)" DestinationFolder="$(BuildManagerGameOutput)" SkipUnchangedFiles="false" Condition="'@(_BMPatchedDllPaths)' != ''" />
+ </Target>
+
  <!-- The compiler writes the implementation assembly into IntermediateOutputPath.
       Explicitly deploy it after Build so an older DLL cannot survive in the
       playable directory when output-path redirection and incremental builds mix. -->
@@ -38,7 +109,72 @@
   <Message Importance="high" Text="Build Manager deployed and verified: $(_BMDeployedAssembly)" />
  </Target>
 
- <Target Name="BuildManagerOutputNote" AfterTargets="BuildManagerDeployMainAssembly"
+
+ <!-- Preserve the game's Content tree in the playable directory. This is a
+      deployment fallback independent of SDK None/Content item metadata. -->
+ <Target Name="BuildManagerDeployContentTree"
+         AfterTargets="Build"
+         Condition="'$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(BuildManagerGameOutput)' != '' and '$(IsCrossTargetingBuild)' != 'true'">
+  <ItemGroup>
+   <_BMContentFiles Include="$(MSBuildProjectDirectory)\Content\**\*"
+                    Exclude="$(MSBuildProjectDirectory)\Content\**\bin\**;$(MSBuildProjectDirectory)\Content\**\obj\**" />
+  </ItemGroup>
+  <MakeDir Directories="$(BuildManagerGameOutput)\Content" Condition="'@(_BMContentFiles)' != ''" />
+  <Copy SourceFiles="@(_BMContentFiles)"
+        DestinationFiles="@(_BMContentFiles->'$(BuildManagerGameOutput)\Content\%(RecursiveDir)%(Filename)%(Extension)')"
+        SkipUnchangedFiles="true"
+        Condition="'@(_BMContentFiles)' != ''" />
+  <Message Importance="high" Text="[Build Manager content] Deployed @(_BMContentFiles->Count()) files, preserving paths under Content."
+           Condition="'@(_BMContentFiles)' != ''" />
+  <Warning Text="[Build Manager content] No files found under $(MSBuildProjectDirectory)\Content; verify asset source layout."
+           Condition="'@(_BMContentFiles)' == ''" />
+ </Target>
+
+ <!-- Discover loose XNB trees outside Content (e.g. MiniGame1 and MiniGame2).
+      Preserve their source-relative paths under deployed Content; do not merge
+      same-named assets from separate directories. Opt out with
+      -p:BuildManagerDeployLooseXnb=false for projects with custom layouts. -->
+ <PropertyGroup>
+  <BuildManagerDeployLooseXnb Condition="'$(BuildManagerDeployLooseXnb)' == ''">true</BuildManagerDeployLooseXnb>
+ </PropertyGroup>
+ <Target Name="BuildManagerDeployLooseXnbTrees"
+         AfterTargets="Build"
+         Condition="'$(BuildManagerDeployLooseXnb)' == 'true' and '$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(BuildManagerGameOutput)' != '' and '$(IsCrossTargetingBuild)' != 'true'">
+  <ItemGroup>
+   <!-- RecursiveDir starts with the folder name (MiniGame1\, MiniGame2\, etc.).
+        The Content tree is handled by BuildManagerDeployContentTree. -->
+   <_BMLooseXnb Include="$(MSBuildProjectDirectory)\**\*.xnb"
+                Exclude="$(MSBuildProjectDirectory)\Content\**;$(MSBuildProjectDirectory)\bin\**;$(MSBuildProjectDirectory)\obj\**;$(MSBuildProjectDirectory)\.git\**;$(MSBuildProjectDirectory)\packages\**;$(MSBuildProjectDirectory)\audio-conversion\**;$(MSBuildProjectDirectory)\effect-recovery\**;$(MSBuildProjectDirectory)\XnaRedirect-*\**" />
+  </ItemGroup>
+  <Copy SourceFiles="@(_BMLooseXnb)"
+        DestinationFiles="@(_BMLooseXnb->'$(BuildManagerGameOutput)\Content\%(RecursiveDir)%(Filename)%(Extension)')"
+        SkipUnchangedFiles="true"
+        Condition="'@(_BMLooseXnb)' != ''" />
+  <Message Importance="high"
+           Text="[Build Manager loose XNB] Deployed @(_BMLooseXnb->Count()) XNB files from folders outside Content, retaining subfolders."
+           Condition="'@(_BMLooseXnb)' != ''" />
+ </Target>
+
+
+ <!-- Final shader synchronization for converted effects. Original XNBs remain untouched.
+      This target is invoked by the existing output note after the main assembly deploy.
+      Shader compilers that run later than this must explicitly depend on this target. -->
+ <Target Name="BuildManagerDeployConvertedEffects"
+         Condition="'$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(BuildManagerGameOutput)' != '' and '$(IsCrossTargetingBuild)' != 'true'">
+  <ItemGroup>
+   <_BMConvertedEffects Include="$(MSBuildProjectDirectory)\Content\**\*.fxb" />
+  </ItemGroup>
+  <MakeDir Directories="$(BuildManagerGameOutput)\Content" Condition="'@(_BMConvertedEffects)' != ''" />
+  <Copy SourceFiles="@(_BMConvertedEffects)"
+        DestinationFiles="@(_BMConvertedEffects->'$(BuildManagerGameOutput)\Content\%(RecursiveDir)%(Filename)%(Extension)')"
+        SkipUnchangedFiles="true"
+        Condition="'@(_BMConvertedEffects)' != ''" />
+  <Message Importance="high"
+           Text="[SHADERS] Synchronized @(_BMConvertedEffects->Count()) converted FXB files to $(BuildManagerGameOutput)\Content; original XNB files preserved."
+           Condition="'@(_BMConvertedEffects)' != ''" />
+ </Target>
+
+ <Target Name="BuildManagerOutputNote" AfterTargets="BuildManagerDeployMainAssembly" DependsOnTargets="BuildManagerDeployConvertedEffects"
          Condition="'$(MSBuildProjectFullPath)' == '$(BuildManagerMainProject)' and '$(OutputType)' != 'Library' and '$(IsCrossTargetingBuild)' != 'true'">
   <Message Importance="high" Text="Playable game: $(BuildManagerGameOutput)\" />
  </Target>

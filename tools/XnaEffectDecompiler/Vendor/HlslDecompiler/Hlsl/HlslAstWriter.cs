@@ -256,33 +256,77 @@ public class HlslAstWriter : HlslWriter
     /// <summary>
     /// Whether every write of the variable is partial precision, so it can be
     /// declared half. All writes count: fxc mixes _pp and full writes to a register.
+    /// A constant half holds exactly - a loop sum's start - neither qualifies nor
+    /// disqualifies, but some write must be partial precision.
     /// </summary>
     private bool AssignsOnlyPartialPrecision(HlslTreeNode[] group)
     {
-        if (group.Length == 0 || !group.All(IsPartialPrecisionAssignment))
+        if (group.Length == 0 || !group.All(node =>
+            node is TempAssignmentNode assignment && WritesPartialPrecision(assignment) != false))
         {
             return false;
         }
-        List<TempVariableNode> variables =
-            [.. group.Cast<TempAssignmentNode>().Select(assignment => assignment.TempVariable)];
+        return WritesOnlyPartialPrecision(
+            [.. group.Cast<TempAssignmentNode>().Select(assignment => assignment.TempVariable)],
+            group.Any(node => WritesPartialPrecision((TempAssignmentNode)node) == true));
+    }
+
+    // Whether the function's writes of the variables are all partial precision.
+    private bool WritesOnlyPartialPrecision(List<TempVariableNode> variables, bool anyPartialPrecision = false)
+    {
         bool onlyPartialPrecision = true;
         new StatementVisitor(_functionStatements).Visit(statement =>
         {
             foreach (TempAssignmentNode assignment in statement.Outputs.Values.OfType<TempAssignmentNode>())
             {
-                if (variables.Any(variable => ReferenceEquals(variable, assignment.TempVariable))
-                    && !IsPartialPrecisionAssignment(assignment))
+                if (variables.Any(variable => ReferenceEquals(variable, assignment.TempVariable)))
                 {
-                    onlyPartialPrecision = false;
+                    bool? writes = WritesPartialPrecision(assignment);
+                    onlyPartialPrecision &= writes != false;
+                    anyPartialPrecision |= writes == true;
                 }
             }
         });
-        return onlyPartialPrecision;
+        return onlyPartialPrecision && anyPartialPrecision;
     }
 
-    private static bool IsPartialPrecisionAssignment(HlslTreeNode node)
+    // Null for a constant half holds exactly, which is the same at either precision.
+    private bool? WritesPartialPrecision(TempAssignmentNode assignment)
     {
-        return node is TempAssignmentNode { Value: ConvertOperation { TargetType: "half" } };
+        if (assignment.Value is ConstantNode constant && (float)(Half)constant.Value == constant.Value)
+        {
+            return null;
+        }
+        return IsPartialPrecisionAssignment(assignment);
+    }
+
+    private bool IsPartialPrecisionAssignment(HlslTreeNode node)
+    {
+        if (node is not TempAssignmentNode assignment)
+        {
+            return false;
+        }
+        // The value itself was asked for at partial precision.
+        if (assignment.Value is ConvertOperation { TargetType: "half" })
+        {
+            return true;
+        }
+        // A copy of a variable already declared half holds half values.
+        if (assignment.Value is TempVariableNode variable)
+        {
+            return variable.IsHalf;
+        }
+        // A partial precision input, read without a cast because its signature
+        // already declares it half.
+        if (assignment.Value is RegisterInputNode input && _compiler.IsPartialPrecisionInput(input))
+        {
+            return true;
+        }
+        // A variable named for a value several partial precision reads share: the
+        // cast sits on each reader rather than on the one write.
+        return assignment.TempVariable.Outputs.Count > 0
+            && assignment.TempVariable.Outputs.All(reader =>
+                reader is ConvertOperation { TargetType: "half" });
     }
 
     private void MarkPartialPrecision(HlslTreeNode[] group)
@@ -367,11 +411,23 @@ public class HlslAstWriter : HlslWriter
         });
     }
 
+    // The loop counters each open block declares: a for's counter belongs to the
+    // block around it, so a later loop in that block or within it takes another name.
+    private readonly Stack<HashSet<string>> _blockCounters = new();
+
     private void WriteStatements(IList<IStatement> statements)
     {
-        foreach (IStatement statement in statements)
+        _blockCounters.Push([]);
+        try
         {
-            WriteStatement(statement);
+            foreach (IStatement statement in statements)
+            {
+                WriteStatement(statement);
+            }
+        }
+        finally
+        {
+            _blockCounters.Pop();
         }
     }
 
@@ -1070,13 +1126,26 @@ public class HlslAstWriter : HlslWriter
 
     private void WriteClipStatement( ClipStatement clip)
     {
-        string compiled = _compiler.Compile(clip.Values.Select(Reduce));
+        HlslTreeNode[][] values = [[.. clip.Values.Select(Reduce)]];
+        // A fetch a later statement reads again is repeated, which fxc merges for
+        // free, unless it is half: then it is named here (DroppedHalfCast), or the
+        // cast this read drops costs the merged fetch its _pp.
+        if (Reachable(values[0]).Any(node => node is ConvertOperation { TargetType: "half" } cast
+            && Computed(cast) is TextureLoadOutputNode))
+        {
+            WriteSharedSubexpressions(values);
+        }
+        string compiled = _compiler.Compile(values[0]);
         WriteLine($"clip({compiled});");
     }
 
+    // The count fxc gives the rep it makes of a while loop.
+    private const uint WhileRepeatCount = 255;
+
     private void WriteLoopStatement(LoopStatement loop)
     {
-        if (WritesFlowAttributes || NeedsLoopAttribute(loop) || (_branchDepth > 0 && IsCountedByUniform(loop)))
+        if (WritesFlowAttributes || loop.HasLoopAttribute || NeedsLoopAttribute(loop)
+            || (_branchDepth > 0 && IsCountedByUniform(loop)))
         {
             WriteLine("[loop]");
         }
@@ -1091,13 +1160,29 @@ public class HlslAstWriter : HlslWriter
             string increment = _compiler.Compile(Reduce(loop.Increment)).TrimEnd(';');
             WriteLine($"for ({initializer}; {condition}; {increment}) {{");
         }
+        else if (loop.RepeatCount == WhileRepeatCount && !loop.HasLoopCounter
+            && TryGetExitTest(loop, out HlslTreeNode whileCondition, out IStatement[] whileExitTest))
+        {
+            // fxc's rep for a while loop: a break opening it is the condition again.
+            WriteLine($"while ({_compiler.Compile(Reduce(whileCondition))}) {{");
+            body = [.. loop.Body.Where(statement => !whileExitTest.Contains(statement))];
+        }
         else if (loop.RepeatCount is uint || loop.RepeatCountNode != null)
         {
             string variableName = GetLoopVariableName(_loopDepth);
             string count = loop.RepeatCount is uint repeatCount
                 ? repeatCount.ToString()
                 : _compiler.Compile(Reduce(loop.RepeatCountNode));
-            WriteLine($"for (int {variableName} = 0; {variableName} < {count}; {variableName}++) {{");
+            string condition = $"{variableName} < {count}";
+            // A break opening the body joins the condition: fxc makes it one breakc,
+            // where if/break/endif costs two more.
+            if (TryGetExitTest(loop, out HlslTreeNode exitCondition, out IStatement[] exitTest))
+            {
+                string exit = _compiler.Compile(Reduce(exitCondition));
+                condition += exit.Contains("||") ? $" && ({exit})" : $" && {exit}";
+                body = [.. loop.Body.Where(statement => !exitTest.Contains(statement))];
+            }
+            WriteLine($"for (int {variableName} = 0; {condition}; {variableName}++) {{");
             // In the `loop aL, iN` form, aL in the body is this variable.
             if (loop.HasLoopCounter)
             {
@@ -1166,8 +1251,12 @@ public class HlslAstWriter : HlslWriter
             {
                 continue;
             }
+            // A D3D9 break_<rel> repeats its one test per component.
             if (statement is not BreakStatement breakStatement
-                || breakStatement.Comparison is not ComparisonNode comparison
+                || (breakStatement.Comparison is GroupNode group
+                    && group.Inputs.All(c => NodeGrouper.AreNodesEquivalent(c, group.Inputs[0]))
+                    ? group.Inputs[0]
+                    : breakStatement.Comparison) is not ComparisonNode comparison
                 || ConstantMatcher.TryEvaluateComparison(comparison) != null
                 || comparison.Inverted() is not ComparisonNode opposite)
             {
@@ -1282,20 +1371,28 @@ public class HlslAstWriter : HlslWriter
     }
 
     // Counters must not shadow an enclosing counter or the input struct `i`;
-    // the counter is renamed, not the struct.
+    // the counter is renamed, not the struct. Nor may one repeat a counter an
+    // earlier loop declared in an open block (X3078): it takes the next depth's name.
     private string GetLoopVariableName(int depth)
     {
         bool inputInScope = _registers.MethodInputRegisters.Count > 1
             || _shader.Type == ShaderType.Geometry;
         bool outputInScope = HasOutputStruct;
 
-        string name = depth < 3 ? new string((char)('i' + depth), 1) : $"i{depth}";
-        while ((inputInScope && name == _registers.InputVariableName)
-            || (outputInScope && name == _registers.OutputVariableName))
+        for (; ; depth++)
         {
-            name += "_";
+            string name = depth < 3 ? new string((char)('i' + depth), 1) : $"i{depth}";
+            while ((inputInScope && name == _registers.InputVariableName)
+                || (outputInScope && name == _registers.OutputVariableName))
+            {
+                name += "_";
+            }
+            if (!_blockCounters.Any(counters => counters.Contains(name)))
+            {
+                _blockCounters.Peek().Add(name);
+                return name;
+            }
         }
-        return name;
     }
 
     private void WriteSwitchStatement(SwitchStatement switchStatement)
@@ -1374,7 +1471,7 @@ public class HlslAstWriter : HlslWriter
         // Name the condition's repeated operands above the if. The predicate itself
         // stays unnamed (see IStatement.NamedHeldNodes); its operands cost nothing.
         WriteSharedSubexpressions([[.. tested]]);
-        if (WritesFlowAttributes)
+        if (WritesFlowAttributes || ifStatement.HasBranchAttribute)
         {
             WriteLine("[branch]");
         }
@@ -1523,9 +1620,12 @@ public class HlslAstWriter : HlslWriter
         IDictionary<RegisterComponentKey, HlslTreeNode> inputs)
     {
         // Not variables the block was handed; a register reused for a fresh one is new.
+        // A phi hands one only once declared: a loop's phi over a value set first
+        // in this block (its entry a zeroed register) hands nothing yet.
         var newAssignments = outputs
             .Where(o => o.Value is TempVariableNode)
-            .Where(o => !(inputs.TryGetValue(o.Key, out HlslTreeNode input) && HandsVariable(input, o.Value)))
+            .Where(o => !(inputs.TryGetValue(o.Key, out HlslTreeNode input) && HandsVariable(input, o.Value)
+                && (input is not PhiNode || IsDeclared((TempVariableNode)o.Value))))
             .ToDictionary();
         if (newAssignments.Count > 0)
         {
@@ -1540,6 +1640,15 @@ public class HlslAstWriter : HlslWriter
                 {
                     continue;
                 }
+                // Declared ahead of its writes (before an if whose branches assign
+                // it), so they say whether it is half.
+                if (WritesOnlyPartialPrecision([.. group.Cast<TempVariableNode>()]))
+                {
+                    foreach (TempVariableNode lane in group.Cast<TempVariableNode>())
+                    {
+                        lane.IsHalf = true;
+                    }
+                }
                 string size = variable.VariableSize != 1 ? variable.VariableSize.ToString() : "";
                 string type = variable.Qualifier + variable.TypeName;
                 WriteLine($"{type}{size} {_registers.TemporaryPrefix}{variable.DeclarationIndex};");
@@ -1553,6 +1662,12 @@ public class HlslAstWriter : HlslWriter
         return ReferenceEquals(input, variable)
             || (input is TempAssignmentNode assignment && ReferenceEquals(assignment.TempVariable, variable))
             || (input is PhiNode phi && phi.Inputs.Any(i => HandsVariable(i, variable)));
+    }
+
+    private bool IsDeclared(TempVariableNode variable)
+    {
+        return _declaredVariables.Contains(variable)
+            || (variable.DeclarationIndex is int index && _declaredIndices.Contains(index));
     }
 
     /// <summary>
@@ -1752,7 +1867,67 @@ public class HlslAstWriter : HlslWriter
     {
         node = _templateMatcher.Reduce(node);
         NodeFinalizer.Finalize([node]);
+        CastConstantsBesideHalfInputs(node);
         return node;
+    }
+
+    /// <summary>
+    /// fxc declares an input dcl_pp only where every read of it is half, and a
+    /// float constant beside it in an instruction makes the read full precision.
+    /// The original's constant was cast half, which leaves nothing in the
+    /// bytecode but the _pp, so a _pp instruction reading a half input casts the
+    /// constants it reads.
+    /// </summary>
+    private void CastConstantsBesideHalfInputs(HlslTreeNode root)
+    {
+        if (!_registers.IsShaderModel3OrEarlier)
+        {
+            return;
+        }
+        foreach (ConvertOperation cast in Reachable([root]).OfType<ConvertOperation>()
+            .Where(cast => cast.TargetType == "half" && cast.Value is Operation).ToList())
+        {
+            // The instruction's own nodes: the result and what it built unstamped.
+            var reads = new List<(HlslTreeNode Reader, int Index)>();
+            var visited = HlslTreeNode.NewNodeSet();
+            void Collect(HlslTreeNode node)
+            {
+                if (!visited.Add(node))
+                {
+                    return;
+                }
+                for (int i = 0; i < node.Inputs.Count; i++)
+                {
+                    HlslTreeNode input = node.Inputs[i];
+                    if (input is RegisterInputNode)
+                    {
+                        reads.Add((node, i));
+                    }
+                    else if (input is GroupNode
+                        || input is Operation and not ConvertOperation && input.SourceInstruction == 0)
+                    {
+                        Collect(input);
+                    }
+                }
+            }
+            Collect(cast.Value);
+            if (!reads.Any(read => _compiler.IsPartialPrecisionInput((RegisterInputNode)read.Reader.Inputs[read.Index])))
+            {
+                continue;
+            }
+            foreach ((HlslTreeNode reader, int index) in reads)
+            {
+                var constant = (RegisterInputNode)reader.Inputs[index];
+                if (_registers.FindConstant(constant) == null)
+                {
+                    continue;
+                }
+                constant.Outputs.Remove(reader);
+                var halfConstant = new ConvertOperation(constant, "half");
+                reader.Inputs[index] = halfConstant;
+                halfConstant.Outputs.Add(reader);
+            }
+        }
     }
 
     private static bool IsPhiRead(HlslTreeNode value)
@@ -1978,6 +2153,59 @@ public class HlslAstWriter : HlslWriter
         }
     }
 
+    // Nodes a statement may write out unnamed and still be compiled to measure:
+    // a large real statement holds a few hundred thousand, measured in well under
+    // a second.
+    private const long WrittenOutBudget = 1_000_000;
+
+    /// <summary>
+    /// How many nodes the roots' text holds with nothing named: a node read twice
+    /// is written twice. Counting stops past the budget.
+    /// </summary>
+    private static long WrittenOutSize(IEnumerable<HlslTreeNode> roots)
+    {
+        var rootSet = HlslTreeNode.NewNodeSet();
+        foreach (HlslTreeNode root in roots)
+        {
+            rootSet.Add(root);
+        }
+        // Inputs first: a node is sized once all its inputs are.
+        var sizes = new Dictionary<HlslTreeNode, long>(ReferenceEqualityComparer.Instance);
+        var stack = new Stack<(HlslTreeNode Node, bool Expanded)>(rootSet.Select(root => (root, false)));
+        while (stack.Count != 0)
+        {
+            (HlslTreeNode node, bool expanded) = stack.Pop();
+            if (sizes.ContainsKey(node))
+            {
+                continue;
+            }
+            if (!expanded)
+            {
+                stack.Push((node, true));
+                foreach (HlslTreeNode input in HlslTreeNode.TraversableInputs(node))
+                {
+                    if (!sizes.ContainsKey(input))
+                    {
+                        stack.Push((input, false));
+                    }
+                }
+                continue;
+            }
+            long size = 1;
+            foreach (HlslTreeNode input in HlslTreeNode.TraversableInputs(node))
+            {
+                size = Math.Min(size + sizes[input], WrittenOutBudget + 1);
+            }
+            sizes[node] = size;
+        }
+        long total = 0;
+        foreach (HlslTreeNode root in rootSet)
+        {
+            total = Math.Min(total + sizes[root], WrittenOutBudget + 1);
+        }
+        return total;
+    }
+
     private static bool ReadsAnyOf(HlslTreeNode node, HashSet<HlslTreeNode> variables)
     {
         return Reachable([node]).Any(variables.Contains);
@@ -2034,8 +2262,14 @@ public class HlslAstWriter : HlslWriter
 
         // Named: sizeable subexpressions written more than once, then repeated text.
         // Counted from compiled text, not graph consumers: a length inside a
-        // normalize has many consumers but is never written out.
-        Dictionary<HlslTreeNode, int> written = MeasureAndNumber(registerGroups).WrittenCounts();
+        // normalize has many consumers but is never written out. Text too large to
+        // compile (a chain of values each read twice doubles at every link) is
+        // counted by consumers instead; naming them makes it small enough.
+        CompileMeasurement measured = null;
+        Dictionary<HlslTreeNode, int> written =
+            WrittenOutSize(registerGroups.SelectMany(g => g)) <= WrittenOutBudget
+                ? (measured = MeasureAndNumber(registerGroups)).WrittenCounts()
+                : consumers;
 
         // Deepest first, so an inner shared node is named before its container.
         var candidates = new List<HlslTreeNode>();
@@ -2069,7 +2303,9 @@ public class HlslAstWriter : HlslWriter
             reachable.Add(node);
         }
         resourceInfo.AddRange(NameCandidates(candidates, reachable, roots));
-        resourceInfo.AddRange(NameRepeatedText(registerGroups, resourceInfo, roots));
+        // Nothing named since the measurement: it is the first round's compile.
+        resourceInfo.AddRange(NameRepeatedText(registerGroups, resourceInfo, roots,
+            resourceInfo.Count == 0 ? measured : null));
         if (MergeVectorReads(resourceInfo, _lastRecording))
         {
             CloseUpNumbering(resourceInfo);
@@ -2128,7 +2364,9 @@ public class HlslAstWriter : HlslWriter
         }
         foreach (TempAssignmentNode assignment in named.SelectMany(g => g).OfType<TempAssignmentNode>())
         {
-            if (assignment.Value is LoadStructuredNode or TextureLoadOutputNode or ResourceLoadNode
+            // Or a fetch named half (DroppedHalfCast's): later readers read the cast.
+            if ((assignment.Value is LoadStructuredNode or TextureLoadOutputNode or ResourceLoadNode
+                    || assignment.Value is ConvertOperation { TargetType: "half", Value: TextureLoadOutputNode })
                 && !_namedLoads.ContainsKey(assignment.Value))
             {
                 _namedLoads[assignment.Value] = (assignment.TempVariable, _currentStatement);
@@ -2308,15 +2546,55 @@ public class HlslAstWriter : HlslWriter
     /// <summary>
     /// Names expressions the statement's text repeats, one at a time, recompiling
     /// after each. Measured on text because grouping changes what is written.
+    /// A measurement of these groups already made stands for the first compile.
     /// </summary>
+    /// <summary>
+    /// Whether the candidate reads the new value of a variable this statement
+    /// reassigns: read by a group written after the reassignment. A name sorts
+    /// ahead of a reassignment, where the variable still holds its old value -
+    /// `t3 = tex(a[t2.x]); t2.x = i;` - and a read of the new value cannot be told
+    /// from a read of the old. Left in its group, it is read after the assignment.
+    /// </summary>
+    private static bool ReadsOwnAssignment(HlslTreeNode[] candidate, IList<HlslTreeNode[]> registerGroups)
+    {
+        HashSet<HlslTreeNode> read = HlslTreeNode.NewNodeSet();
+        foreach (HlslTreeNode node in Reachable(candidate))
+        {
+            read.Add(node);
+        }
+        for (int g = 0; g < registerGroups.Count; g++)
+        {
+            // A first assignment is sorted among the names by its number; a
+            // reassignment keeps the number it had before the statement.
+            foreach (TempAssignmentNode assignment in registerGroups[g].OfType<TempAssignmentNode>()
+                .Where(assignment => assignment.IsReassignment))
+            {
+                if (!read.Contains(assignment.TempVariable) && !read.Contains(assignment))
+                {
+                    continue;
+                }
+                for (int later = g + 1; later < registerGroups.Count; later++)
+                {
+                    if (Reachable(registerGroups[later]).Any(node => candidate.Contains(node)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private List<HlslTreeNode[]> NameRepeatedText(
-        IList<HlslTreeNode[]> registerGroups, List<HlslTreeNode[]> named, HashSet<HlslTreeNode> roots)
+        IList<HlslTreeNode[]> registerGroups, List<HlslTreeNode[]> named, HashSet<HlslTreeNode> roots,
+        CompileMeasurement measured)
     {
         var assignments = new List<HlslTreeNode[]>();
         while (true)
         {
             IEnumerable<HlslTreeNode[]> groups = registerGroups.Concat(named).Concat(assignments);
-            CompileMeasurement measurement = MeasureAndNumber(groups);
+            CompileMeasurement measurement = measured ?? MeasureAndNumber(groups);
+            measured = null;
             List<(HlslTreeNode[] Nodes, string Text)> recording = measurement.Recording;
             HashSet<HlslTreeNode> grouped = measurement.Grouped;
             List<HlslTreeNode[]> groupMatches = measurement.GroupMatches;
@@ -2341,15 +2619,20 @@ public class HlslAstWriter : HlslWriter
 
             // The fallbacks run only when no node-identical repeat is left, so naming
             // an inner node never preempts naming the nest around it.
+            // A fetch losing its half cast is named whole before SplitRead names
+            // the one lane read here.
             List<HlslTreeNode[]> occurrences = candidate != null
                 ? [candidate]
                 : TextRepeats(recording, grouped, roots)
                     ?? RootOfSeveralRegisters(registerGroups, recording)
                     ?? RootReadAgain(registerGroups, recording, named.Concat(assignments).ToList())
+                    ?? DroppedHalfCast(readers, roots, named.Concat(assignments), recording)
                     ?? SplitRead(readers, grouped, roots, measurement)
                     ?? SharedRoots(registerGroups, readers, recording, groupMatches)
                     ?? SharedInstruction(readers, recording, roots)
-                    ?? ScatteredInstruction(readers, recording, roots);
+                    ?? ScatteredInstruction(readers, recording, roots)
+                    ?? PackedDerivatives(readers, roots, named.Concat(assignments))
+                    ?? DroppedHalfCast(readers, roots, named.Concat(assignments));
             if (occurrences == null)
             {
                 _lastRecording = recording;
@@ -2367,7 +2650,7 @@ public class HlslAstWriter : HlslWriter
             candidate = occurrences[0];
             // Rewiring a shared reader would leak the name into a later statement
             // outside its scope (e.g. the other branch of an if); stop instead.
-            if (ReadersOutOfScope(occurrences))
+            if (ReadersOutOfScope(occurrences) || ReadsOwnAssignment(candidate, registerGroups))
             {
                 _lastRecording = recording;
                 return assignments;
@@ -2406,8 +2689,9 @@ public class HlslAstWriter : HlslWriter
                     Rewire(twin, variables[i], alongside);
                 }
             }
-            // A named whole register value is repointed in its group; Rewire only
-            // moves graph readers, and a register root has none.
+            // A named register value is repointed in its group; Rewire only moves
+            // graph readers, and a register root has none. A lane named with
+            // others (DroppedHalfCast's) is repointed on its own.
             for (int i = 0; i < registerGroups.Count; i++)
             {
                 if (registerGroups[i].Length == candidate.Length
@@ -2415,7 +2699,12 @@ public class HlslAstWriter : HlslWriter
                         ReferenceEquals(pair.First, pair.Second)))
                 {
                     registerGroups[i] = [.. variables];
+                    continue;
                 }
+                registerGroups[i] = [.. registerGroups[i].Select(root =>
+                    Array.FindIndex(candidate, node => ReferenceEquals(node, root) && node is not ConstantNode) is int lane and >= 0
+                        ? variables[lane]
+                        : root)];
             }
             assignments.Add([.. candidate.Select((node, i) => (HlslTreeNode)new TempAssignmentNode(variables[i], node))]);
         }
@@ -2578,7 +2867,8 @@ public class HlslAstWriter : HlslWriter
         {
             return;
         }
-        HashSet<HlslTreeNode> inScope = ValuesOf(body.Skip(index));
+        // Collected only for a group of dot products: most statements have none.
+        HashSet<HlslTreeNode> inScope = null;
         for (int g = 0; g < registerGroups.Count; g++)
         {
             HlslTreeNode[] group = registerGroups[g];
@@ -2589,6 +2879,7 @@ public class HlslAstWriter : HlslWriter
             }
             TempAssignmentNode[] assignments = [.. group.Cast<TempAssignmentNode>()];
             HlslTreeNode[] rows = [.. assignments.Select(assignment => assignment.Value)];
+            inScope ??= ValuesOf(body.Skip(index));
             HashSet<HlslTreeNode> candidates = HlslTreeNode.NewNodeSet();
             foreach (HlslTreeNode node in inScope)
             {
@@ -3182,6 +3473,173 @@ public class HlslAstWriter : HlslWriter
         return null;
     }
 
+    /// <summary>
+    /// Names a partial precision instruction's lanes where fxc would drop their
+    /// `(half)` cast: read by full-precision arithmetic, or written to a float
+    /// output, the cast folds away, and a vector instruction is _pp only if every
+    /// lane is. A half variable keeps it: `half4 t = x * k` rather than
+    /// `(half4)(x * k) * c`. Given the recording, only fetches are named, and also
+    /// one written in pieces (`half4(tex2D(s, uv).xy, 0, tex2D(s, uv).w)`): fxc
+    /// merges the two fetches and drops their _pp.
+    /// </summary>
+    private List<HlslTreeNode[]> DroppedHalfCast(
+        HashSet<HlslTreeNode> readers,
+        HashSet<HlslTreeNode> roots,
+        IEnumerable<HlslTreeNode[]> named,
+        List<(HlslTreeNode[] Nodes, string Text)> recording = null)
+    {
+        bool fetchesOnly = recording != null;
+        // Variables named so far are marked half only when written; their value says.
+        HashSet<HlslTreeNode> halfVariables = HlslTreeNode.NewNodeSet();
+        foreach (TempAssignmentNode assignment in named.SelectMany(group => group).OfType<TempAssignmentNode>())
+        {
+            if (assignment.Value is ConvertOperation { TargetType: "half" })
+            {
+                halfVariables.Add(assignment.TempVariable);
+            }
+        }
+        foreach (IGrouping<int, ConvertOperation> instruction in readers.Concat(roots).Distinct(ReferenceEqualityComparer.Instance)
+            .OfType<ConvertOperation>()
+            .Where(cast => cast.TargetType == "half"
+                && Computed(cast).SourceInstruction != 0
+                && (!fetchesOnly || Computed(cast) is TextureLoadOutputNode)
+                && !cast.Outputs.Any(reader => reader is TempAssignmentNode))
+            .GroupBy(cast => Computed(cast).SourceInstruction))
+        {
+            ConvertOperation[] lanes = [.. instruction.OrderBy(cast => Computed(cast).SourceComponent)];
+            if (lanes.Select(cast => Computed(cast).SourceComponent).Distinct().Count() != lanes.Length
+                || !lanes.Any(cast => IsHalfCastDropped(cast, readers, roots, halfVariables))
+                    && !(fetchesOnly && recording.Count(r => r.Nodes.All(node =>
+                        node is TextureLoadOutputNode && node.SourceInstruction == instruction.Key)) > 1))
+            {
+                continue;
+            }
+            // A fetch later statements read too is named whole, and they read the
+            // name: fxc merges the fetches, and one read without its cast costs
+            // them all the _pp.
+            if (Computed(lanes[0]) is TextureLoadOutputNode && _currentStatement != null)
+            {
+                lanes = [.. ValuesOf(_functionStatements)
+                    .OfType<ConvertOperation>()
+                    .Where(cast => cast.TargetType == "half"
+                        && Computed(cast).SourceInstruction == instruction.Key)
+                    .Concat(lanes)
+                    .GroupBy(cast => Computed(cast).SourceComponent)
+                    .Select(lane => lane.FirstOrDefault(lanes.Contains) ?? lane.First())
+                    .OrderBy(cast => Computed(cast).SourceComponent)];
+            }
+            return [[.. lanes]];
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Names a value's ddx and ddy where one multiply scales both by one factor, as
+    /// gradients for a gradient fetch (`mul r1, r1, c0.y` over dsx in .xy and dsy in
+    /// .zw). Written inline, fxc scales each with its own mul; named, it packs them
+    /// again. Scaled by different factors fxc packs them anyway, and other readers
+    /// (a cross of derivatives) are left alone. One at a time, a named one read
+    /// through its variable.
+    /// </summary>
+    private static List<HlslTreeNode[]> PackedDerivatives(
+        HashSet<HlslTreeNode> readers,
+        HashSet<HlslTreeNode> roots,
+        IEnumerable<HlslTreeNode[]> named)
+    {
+        var valueOf = new Dictionary<HlslTreeNode, HlslTreeNode>(ReferenceEqualityComparer.Instance);
+        foreach (TempAssignmentNode assignment in named.SelectMany(group => group).OfType<TempAssignmentNode>())
+        {
+            valueOf[assignment.TempVariable] = assignment.Value;
+        }
+        static bool IsDerivative(HlslTreeNode node) =>
+            node is PartialDerivativeXOperation or PartialDerivativeYOperation;
+        foreach (IGrouping<int, HlslTreeNode> instruction in readers
+            .Where(node => node.SourceInstruction != 0 && node is MultiplyOperation)
+            .GroupBy(node => node.SourceInstruction))
+        {
+            // Each lane a derivative times the factor.
+            List<(HlslTreeNode Derivative, HlslTreeNode Factor)> lanes = [];
+            foreach (HlslTreeNode lane in instruction)
+            {
+                HlslTreeNode[] inputs = [.. lane.Inputs.Select(input => valueOf.GetValueOrDefault(input, input))];
+                int d = Array.FindIndex(inputs, IsDerivative);
+                if (inputs.Length != 2 || d < 0 || IsDerivative(inputs[1 - d]))
+                {
+                    break;
+                }
+                lanes.Add((inputs[d], inputs[1 - d]));
+            }
+            HlslTreeNode factor = lanes.FirstOrDefault().Factor;
+            if (lanes.Count != instruction.Count()
+                || !lanes.All(lane => ReferenceEquals(lane.Factor, factor)
+                    || lane.Factor is ConstantNode constant && factor is ConstantNode first
+                        && constant.Value == first.Value))
+            {
+                continue;
+            }
+            HlslTreeNode[] derivatives = [.. lanes
+                .Select(lane => lane.Derivative)
+                .Distinct(ReferenceEqualityComparer.Instance)
+                .Cast<HlslTreeNode>()];
+            HlslTreeNode[] across = [.. derivatives.OfType<PartialDerivativeXOperation>()];
+            HlslTreeNode[] down = [.. derivatives.OfType<PartialDerivativeYOperation>()];
+            if (across.Length == 0 || down.Length == 0
+                || !across.Select(node => node.Inputs[0]).ToHashSet(ReferenceEqualityComparer.Instance)
+                    .SetEquals(down.Select(node => node.Inputs[0])))
+            {
+                continue;
+            }
+            foreach (HlslTreeNode[] derivative in new[] { across, down })
+            {
+                if (derivative.All(node => !roots.Contains(node)
+                    && !node.Outputs.Any(reader => reader is TempAssignmentNode)))
+                {
+                    return [[.. derivative.OrderBy(node => node.SourceComponent)]];
+                }
+            }
+        }
+        return null;
+    }
+
+    // The instruction's own value under its cast: a _sat_pp result is cast after
+    // the saturate, and only the instruction's node carries its position.
+    private static HlslTreeNode Computed(ConvertOperation cast)
+    {
+        return cast.Value is SaturateOperation { SourceInstruction: 0 } saturate
+            ? saturate.Inputs[0]
+            : cast.Value;
+    }
+
+    // Whether fxc folds the cast away: arithmetic reads it beside a float operand,
+    // or it is written to a float output, or a gradient fetch reads it. A
+    // comparison of halves keeps it, a vector operand (a dot's) is judged by what
+    // reads the vector, and other readers are left alone.
+    private bool IsHalfCastDropped(
+        HlslTreeNode cast,
+        HashSet<HlslTreeNode> readers,
+        HashSet<HlslTreeNode> roots,
+        HashSet<HlslTreeNode> halfVariables)
+    {
+        if (roots.Contains(cast))
+        {
+            // CompileOutput strips the cast into a half output. Into a float one
+            // fxc keeps it only on a half name, input or _pp result: a mov_pp.
+            return !_registers.MethodOutputRegisters.Any(output =>
+                    output.ResultModifier.HasFlag(ResultModifier.PartialPrecision))
+                && !(cast.Inputs[0] is ConvertOperation { TargetType: "half" }
+                    || cast.Inputs[0] is not Operation && _compiler.IsHalfValued(cast.Inputs[0], halfVariables));
+        }
+        return cast.Outputs.Any(reader => readers.Contains(reader)
+            && (reader is ConvertOperation { TargetType: "half" } or GroupNode
+                ? IsHalfCastDropped(reader, readers, roots, halfVariables)
+                : reader is Operation or ComparisonNode
+                    ? !reader.Inputs.All(input => _compiler.IsHalfValued(input, halfVariables))
+                    // A gradient fetch's arguments, unlike other fetches'.
+                    : reader is TextureLoadOutputNode fetch && fetch.Controls.HasFlag(TextureLoadControls.Grad)
+                        // A matrix's constant registers, never half.
+                        || reader is MatrixMultiplyOutputNode));
+    }
+
     // Whether the components, compiled together, are a constructor of them.
     private bool IsConstructorOnly(IEnumerable<HlslTreeNode> components)
     {
@@ -3246,8 +3704,11 @@ public class HlslAstWriter : HlslWriter
             .Where(node => CostsAnInstruction(node)
                 && !roots.Contains(node)
                 && !grouped.Contains(node))
-            // Not already named, or it would be named every round.
-            .Where(node => !node.Outputs.Any(reader => reader is TempAssignmentNode))
+            // Not already named, or it would be named every round; a name of its
+            // half cast names it too.
+            .Where(node => !node.Outputs.Any(reader => reader is TempAssignmentNode
+                || reader is ConvertOperation { TargetType: "half" } cast
+                    && cast.Outputs.Any(output => output is TempAssignmentNode)))
             .Select(node => (Node: node, Read: WorthNaming(node, writes, text)))
             .Where(node => node.Read > 1)
             .OrderByDescending(node => node.Read)
@@ -3279,7 +3740,9 @@ public class HlslAstWriter : HlslWriter
             or ReflectOutputNode
             or MatrixMultiplyOutputNode
             or LitOutputNode
-            or ConstantNode;
+            or MatrixBlendNode
+            or ConstantNode
+            && !NodeCompiler.IsColorIndex(node);
     }
 
     // All occurrences of text that repeats past the budget from different nodes.
@@ -3290,13 +3753,14 @@ public class HlslAstWriter : HlslWriter
     {
         return recording
             .GroupBy(r => r.Text)
+            // Text written once or short repeats nothing worth naming.
+            .Where(g => (g.Count() - 1) * g.Key.Length >= RepeatedTextBudget)
             .Select(g => (Occurrences: g.Select(r => new NodeList(Broadcast(r.Nodes)))
                     .Distinct().Select(n => n.Nodes).ToList(),
                 Repeated: (g.Count() - 1) * g.Key.Length))
             .Where(r => r.Occurrences.Count > 1)
             // All one width: Broadcast can shrink one occurrence to a single node.
             .Where(r => r.Occurrences.All(nodes => nodes.Length == r.Occurrences[0].Length))
-            .Where(r => r.Repeated >= RepeatedTextBudget)
             .Where(r => r.Occurrences.All(nodes =>
                 nodes.All(n => IsNameable(n) && !roots.Contains(n) && !grouped.Contains(n))))
             .Where(r => r.Occurrences[0].Any(n => n is not ConstantNode))
@@ -3490,6 +3954,7 @@ public class HlslAstWriter : HlslWriter
             variable.IsUnsigned = isUnsigned;
             variable.IsDouble = isDouble;
             variable.IsBool = isBool;
+            variable.MatrixTypeName = nodes is [MatrixBlendNode blend] ? blend.TypeName : null;
         }
     }
 
@@ -3736,16 +4201,14 @@ public class HlslAstWriter : HlslWriter
                 {
                     continue;
                 }
-                // Never one computed from another (e.g. `mul r1.x, 2, r1.x`).
-                if (other.IsInputOf(candidate) || candidate.IsInputOf(other))
-                {
-                    continue;
-                }
                 // Groupable with the first, made by the same instruction, or read as
-                // lanes of one (three dp3s into r3.xyz, then `min r0.xyz, r3.xyz`).
-                if (nodeGrouper.CanGroupComponents(candidate, other)
-                    || HlslTreeNode.IsSameInstruction(candidate, other)
-                    || IsReadAsSiblingLane(candidate, other))
+                // lanes of one (three dp3s into r3.xyz, then `min r0.xyz, r3.xyz`);
+                // never one computed from another (e.g. `mul r1.x, 2, r1.x`). The
+                // graph walks last: most pairs fail the cheaper tests.
+                if ((nodeGrouper.CanGroupComponents(candidate, other)
+                        || HlslTreeNode.IsSameInstruction(candidate, other)
+                        || IsReadAsSiblingLane(candidate, other))
+                    && !other.IsInputOf(candidate) && !candidate.IsInputOf(other))
                 {
                     group.Add(other);
                     named.Add(other);
@@ -3818,7 +4281,7 @@ public class HlslAstWriter : HlslWriter
     private List<HlslTreeNode[]> NamePreciseValues(IList<HlslTreeNode[]> registerGroups,
         List<HlslTreeNode> order, HashSet<HlslTreeNode> roots)
     {
-        if (!_phaseShader.Instructions.OfType<D3D10Instruction>().Any(i => i.PreciseMask != 0))
+        if (!HasPreciseInstructions())
         {
             return [];
         }
@@ -3870,6 +4333,21 @@ public class HlslAstWriter : HlslWriter
             assignments.Add(named);
         }
         return assignments;
+    }
+
+    // Asked for every statement written; the instructions are scanned once per phase.
+    private ShaderModel _preciseScanned;
+    private bool _hasPreciseInstructions;
+
+    private bool HasPreciseInstructions()
+    {
+        if (!ReferenceEquals(_preciseScanned, _phaseShader))
+        {
+            _preciseScanned = _phaseShader;
+            _hasPreciseInstructions = _phaseShader.Instructions.OfType<D3D10Instruction>()
+                .Any(i => i.PreciseMask != 0);
+        }
+        return _hasPreciseInstructions;
     }
 
     // Number of distinct nodes in the expression.

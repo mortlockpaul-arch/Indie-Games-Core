@@ -44,14 +44,14 @@ public sealed class StorageWindow : Window
         }
         var experience = Section("App Experience", "Preferences apply immediately across Build Manager and are remembered.");
         var weird = new CheckBox {
-            Content = "Weird Mode", IsChecked = NavigationSounds.Shared.Enabled,
+            Content = "Enable Ambient Sounds", IsChecked = NavigationSounds.Shared.Enabled,
             Foreground = Foreground, Margin = new Thickness(0, 2, 0, 4),
-            ToolTip = "Quiet synthesized feedback throughout the app. Turn off to mute immediately."
+            ToolTip = "Play subtle interface sounds for buttons and navigation. Uncheck to mute immediately."
         };
         weird.Checked += (_, _) => NavigationSounds.Shared.SetEnabled(true);
         weird.Unchecked += (_, _) => NavigationSounds.Shared.SetEnabled(false);
         experience.Children.Add(weird);
-        experience.Children.Add(new TextBlock { Text = "Quiet sounds for buttons, options and navigation.", FontSize = 12, Foreground = Brush("#9CA3AF"), TextWrapping = TextWrapping.Wrap });
+        experience.Children.Add(new TextBlock { Text = "Play subtle interface sounds when interacting with Build Manager.", FontSize = 12, Foreground = Brush("#9CA3AF"), TextWrapping = TextWrapping.Wrap });
         var zxBox = Section("ZXBox", "Choose the ZXSpectrum source checkout containing Platforms/ZXBox.FNA and Platforms/ZXBox.Monogame. Main-screen launchers build in x64 Release and use its Games folder.");
         var zxRow = new DockPanel();
         var zxBrowse = new Button { Content = "Browse…", MinWidth = 76 };

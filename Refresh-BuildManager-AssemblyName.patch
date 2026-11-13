@@ -1,0 +1,160 @@
+--- a/IndieGames.BuildManager/MainWindow.xaml.cs
++++ b/IndieGames.BuildManager/MainWindow.xaml.cs
+@@ -1077,6 +1077,45 @@
+         Close();
+     }
+ 
++    private List<string> GameBuildPropertyArguments(string projectPath, string configuration, string platform,
++        string framework, string runtime, IEnumerable<string> profileArguments)
++    {
++        var arguments = new List<string>(_storage.BuildArguments(projectPath))
++        {
++            $"-p:Configuration={configuration}",
++            $"-p:Platform={platform}",
++            $"-p:PlatformTarget={platform}"
++        };
++        arguments.AddRange(profileArguments);
++        if (!string.IsNullOrWhiteSpace(framework)) arguments.Add($"-p:TargetFramework={framework}");
++        if (!string.IsNullOrWhiteSpace(runtime)) arguments.Add($"-p:RuntimeIdentifier={runtime}");
++        if (!string.IsNullOrWhiteSpace(DefineConstantsBox.Text))
++            arguments.Add($"-p:DefineConstants={DefineConstantsBox.Text.Trim().Replace(";", "%3B")}");
++        return arguments.Select(EscapeMsbuildPropertyArgument).ToList();
++    }
++
++    private static async Task<string> EvaluateGameAssemblyNameAsync(string engine, bool useVs, string projectPath,
++        string workingDirectory, IEnumerable<string> properties, CancellationToken token)
++    {
++        var arguments = new List<string>();
++        if (!useVs) arguments.Add("msbuild");
++        arguments.AddRange([projectPath, "-nologo", "-getProperty:AssemblyName,TargetName"]);
++        arguments.AddRange(properties);
++        var output = new ConcurrentQueue<string>();
++        int exit = await ProcessRunner.RunAsync(engine, arguments, workingDirectory, line => output.Enqueue(line), token);
++        string result = string.Join(Environment.NewLine, output);
++        int start = result.IndexOf('{');
++        int end = result.LastIndexOf('}');
++        if (exit != 0 || start < 0 || end <= start)
++            throw new InvalidOperationException($"MSBuild could not evaluate AssemblyName (exit {exit}). {result.Trim()}");
++
++        using var document = System.Text.Json.JsonDocument.Parse(result[start..(end + 1)]);
++        string? assemblyName = document.RootElement.GetProperty("Properties").GetProperty("AssemblyName").GetString();
++        if (string.IsNullOrWhiteSpace(assemblyName) || assemblyName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
++            throw new InvalidOperationException($"MSBuild returned an invalid AssemblyName for {projectPath}.");
++        return assemblyName;
++    }
++
+     private async void RunGameButton_Click(object sender, RoutedEventArgs e)
+     {
+         var project = Selected().FirstOrDefault();
+@@ -1108,18 +1147,17 @@
+         {
+             string configuration = Value(ConfigBox);
+             string platform = Value(TargetBox);
+-            string runtime = RuntimeBox.Text.Trim();
++            string runtime = CompatibleRuntimeIdentifier(platform, RuntimeBox.Text);
+             string framework = FrameworkBox.Text.Trim();
+-            string projectName = Path.GetFileNameWithoutExtension(project.Path);
+-            string? assemblyName = null;
+-
+-            // AssemblyName can differ from the project filename (e.g. spaces in XBLIG names).
+-            // Reading the simple property from the project avoids launching an unrelated tool.
+-            var doc = System.Xml.Linq.XDocument.Load(project.Path);
+-            assemblyName = doc.Descendants()
+-                .FirstOrDefault(e => e.Name.LocalName == "AssemblyName" &&
+-                                     !e.Value.Contains("$(", StringComparison.Ordinal))?.Value.Trim();
+-            if (string.IsNullOrWhiteSpace(assemblyName)) assemblyName = projectName;
++            string core = Path.GetDirectoryName(Path.GetFullPath(_storage.Solution))!;
++            var profile = GameBuildProfiles.Prepare(project.Path, Value(GameFrameworkBox), Value(NetworkBackendBox),
++                Value(MonoGamePlatformBox), MonoGameVersionBox.Text.Trim(), core, _storage.BuildCache);
++            bool useVs = UseVsBox.IsChecked == true;
++            string engine = useVs ? MsbuildPathBox.Text.Trim() : "dotnet";
++            string evaluationDirectory = useVs ? gameDirectory : _storage.SdkWorkingDirectory(project.Path);
++            var properties = GameBuildPropertyArguments(project.Path, configuration, platform, framework, runtime, profile.Arguments);
++            string assemblyName = await EvaluateGameAssemblyNameAsync(engine, useVs, project.Path,
++                evaluationDirectory, properties, CancellationToken.None);
+ 
+             // A playable deployment may lag behind the last compiled bin output.
+             // Synchronize the game's managed entry assembly before choosing the launch EXE.
+@@ -1136,10 +1174,10 @@
+                 .Where(path => !path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                     .Any(part => part.Equals("ref", StringComparison.OrdinalIgnoreCase) ||
+                                  part.Equals("obj", StringComparison.OrdinalIgnoreCase)))
++                .Where(path => Path.GetFileNameWithoutExtension(path).Equals(assemblyName, StringComparison.OrdinalIgnoreCase))
+                 .Select(path => new
+                 {
+                     Path = path,
+-                    Name = Path.GetFileNameWithoutExtension(path),
+                     Parts = Path.GetRelativePath(binDirectory, path)
+                         .Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                     Modified = File.GetLastWriteTimeUtc(path)
+@@ -1149,8 +1187,6 @@
+                     item.Path,
+                     item.Modified,
+                     Score =
+-                        (item.Name.Equals(assemblyName, StringComparison.OrdinalIgnoreCase) ? 1000 :
+-                         item.Name.Equals(projectName, StringComparison.OrdinalIgnoreCase) ? 900 : 0) +
+                         (item.Parts.Any(part => part.Equals(configuration, StringComparison.OrdinalIgnoreCase)) ? 100 : 0) +
+                         (item.Parts.Any(part => part.Equals(platform, StringComparison.OrdinalIgnoreCase)) ? 50 : 0) +
+                         (string.IsNullOrWhiteSpace(runtime) || item.Parts.Any(part => part.Equals(runtime, StringComparison.OrdinalIgnoreCase)) ? 25 : 0) +
+@@ -1162,7 +1198,6 @@
+                                                 part.Equals("win-x64", StringComparison.OrdinalIgnoreCase)) &&
+                          platform.Equals("x86", StringComparison.OrdinalIgnoreCase) ? 200 : 0)
+                 })
+-                .Where(item => item.Score >= 900)
+                 .OrderByDescending(item => item.Score)
+                 .ThenByDescending(item => item.Modified)
+                 .ToList();
+@@ -2245,37 +2280,34 @@
+                 if (!vs) args.Add(action == "restore" ? "restore" : "build");
+                 args.Add(project.Path);
+                 _storage.Archive = Path.GetFullPath(RootBox.Text.Trim());
+-                args.AddRange(_storage.BuildArguments(project.Path).Select(EscapeMsbuildPropertyArgument));
+                 if (vs) args.Add(action switch { "rebuild" => "-t:Rebuild", "clean" => "-t:Clean", "restore" => "-t:Restore", _ => "-t:Build" });
+                 else if (action == "rebuild") args.Add("-t:Rebuild");
+                 else if (action == "clean") args.Add("-t:Clean");
+-                args.Add($"-p:Configuration={Value(ConfigBox)}");
+-                args.Add($"-p:Platform={Value(TargetBox)}");
+-                args.Add($"-p:PlatformTarget={Value(TargetBox)}");
+-                args.AddRange(profile.Arguments);
+-                if (!string.IsNullOrWhiteSpace(FrameworkBox.Text)) args.Add($"-p:TargetFramework={FrameworkBox.Text.Trim()}");
+-                // Never pass a stale x64 RID with an x86 PlatformTarget (NETSDK1032).
+                 string buildRuntime = CompatibleRuntimeIdentifier(Value(TargetBox), RuntimeBox.Text);
+-                if (!string.IsNullOrWhiteSpace(buildRuntime))
+-                    args.Add($"-p:RuntimeIdentifier={buildRuntime}");
+                 if (!string.Equals(buildRuntime, RuntimeBox.Text.Trim(), StringComparison.OrdinalIgnoreCase))
+                     Log($"RuntimeIdentifier corrected for {Value(TargetBox)}: {RuntimeBox.Text.Trim()} -> {buildRuntime}");
++                var properties = GameBuildPropertyArguments(project.Path, Value(ConfigBox), Value(TargetBox),
++                    FrameworkBox.Text.Trim(), buildRuntime, profile.Arguments);
++                args.AddRange(properties);
+                 if (!string.IsNullOrWhiteSpace(DefineConstantsBox.Text))
+-                {
+-                    // MSBuild -p treats semicolons as property separators.
+-                    // Escape them as %3B to preserve the full DefineConstants value.
+-                    string symbols = DefineConstantsBox.Text.Trim().Replace(";", "%3B");
+-                    args.Add($"-p:DefineConstants={symbols}");
+                     Log("Note: DefineConstants overrides the project's evaluated symbols for this build.");
+-                }
+                 if (action != "restore" && !vs && NoRestoreBox.IsEnabled && NoRestoreBox.IsChecked == true) args.Add("--no-restore");
+-                // Apply MSBuild escaping to every property, including the layout paths.
+-                // This prevents commas in game names from becoming extra properties.
+-                for (int i = 0; i < args.Count; i++)
+-                    args[i] = EscapeMsbuildPropertyArgument(args[i]);
+                 Log($"> {exe} {string.Join(" ", args.Select(a => a.Contains(' ') ? "\"" + a + "\"" : a))}");
+                     string workingDirectory = vs ? Path.GetDirectoryName(project.Path)! : _storage.SdkWorkingDirectory(project.Path);
+                     int code = await ProcessRunner.RunAsync(exe, args, workingDirectory, BuildOutput, token);
++                    if (code == 0 && (action is "build" or "rebuild"))
++                    {
++                        try
++                        {
++                            string name = await EvaluateGameAssemblyNameAsync(exe, vs, project.Path,
++                                workingDirectory, properties, token);
++                            Log($"[LAUNCH] Evaluated AssemblyName: {name}");
++                        }
++                        catch (Exception error) when (error is not OperationCanceledException)
++                        {
++                            Log($"WARNING: Could not refresh AssemblyName for {project.Name}: {error.Message}");
++                        }
++                    }
+                     _latestBuildErrors[Path.GetFullPath(project.Path)] = errors.Keys.OrderBy(s => s, StringComparer.OrdinalIgnoreCase).ToArray();
+                     SetDllPipelineForGame(project, 2, code == 0 ? "Complete" : "Failed",
+                         $"{operation} finished with exit code {code}; {errors.Count} errors, {warnings.Count} warnings");

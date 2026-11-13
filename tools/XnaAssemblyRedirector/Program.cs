@@ -22,7 +22,8 @@ internal static class Program
             var opts = Parse(args);
             var mode = opts.GetValueOrDefault("mode", "scan").ToLowerInvariant();
             if (mode == "apply") mode = "patch";
-            if (mode is not ("scan" or "patch" or "verify" or "verify-members" or "sanitize")) throw new ArgumentException("--mode must be scan, patch, verify, verify-members, or sanitize");
+            if (mode is not ("scan" or "patch" or "verify" or "verify-members" or "sanitize" or "repair-identities")) throw new ArgumentException("--mode must be scan, patch, verify, verify-members, sanitize, or repair-identities");
+            if (mode == "repair-identities") return RepairIdentities(opts);
             if (!opts.TryGetValue("input", out var input)) throw new ArgumentException("Missing --input <dll-or-folder>");
             var files = Directory.Exists(input)
                 ? Directory.EnumerateFiles(input, "*.dll", SearchOption.TopDirectoryOnly).ToArray()
@@ -48,7 +49,23 @@ internal static class Program
             {
                 try
                 {
-                    using var assembly = AssemblyDefinition.ReadAssembly(file, new ReaderParameters { InMemory = true });
+                    // Cecil also resolves referenced assemblies while WRITING metadata
+                    // (for example, when serializing constants whose types live in NetStub).
+                    // The resolver must be attached to the input module, not just used
+                    // while loading replacement type definitions.
+                    using var resolver = new DefaultAssemblyResolver();
+                    foreach (var candidate in new[] { file, fnaPath, stubPath, opts.GetValueOrDefault("replacement") })
+                    {
+                        if (string.IsNullOrWhiteSpace(candidate)) continue;
+                        var directory = Path.GetDirectoryName(Path.GetFullPath(candidate));
+                        if (!string.IsNullOrWhiteSpace(directory) && Directory.Exists(directory))
+                            resolver.AddSearchDirectory(directory);
+                    }
+                    using var assembly = AssemblyDefinition.ReadAssembly(file, new ReaderParameters
+                    {
+                        InMemory = true,
+                        AssemblyResolver = resolver
+                    });
                     var module = assembly.MainModule;
                     if (mode == "sanitize")
                     {
@@ -87,6 +104,7 @@ internal static class Program
                     var typeMappings =
                         new Dictionary<TypeReference, AssemblyNameReference>();
 
+                    var missingTypes = new HashSet<string>(StringComparer.Ordinal);
                     var typeRefs = module.GetTypeReferences().ToArray();
 
                     foreach (var tr in typeRefs)
@@ -106,11 +124,12 @@ internal static class Program
 
                         // Discover which replacement assembly actually defines the type.
                         var matches = replacementAssemblies
-                            .Where(candidate => candidate.types.Contains(top.FullName))
+                            .Where(candidate => candidate.types.Contains(GetReplacementTypeName(top)))
                             .ToArray();
 
                         if (matches.Length == 0)
                         {
+                            missingTypes.Add(top.FullName);
                             unsupported.Add(
                                 $"Missing replacement for {top.FullName} " +
                                 $"(original: {original.Name})");
@@ -135,6 +154,9 @@ internal static class Program
                         foreach (var item in unsupported.Take(30))
                             Console.WriteLine($"  UNSUPPORTED: {item}");
 
+                        if (missingTypes.Count > 0)
+                            LogUnmappedCallSites(module, missingTypes);
+
                         Console.WriteLine(
                             $"  SKIPPED: {unsupported.Count} incompatible or unmapped type(s)");
 
@@ -142,9 +164,10 @@ internal static class Program
                         continue;
                     }
 
+                    var legacyColorConstructors = new List<MethodReference>();
                     if (mode == "verify-members" || mode == "patch")
                     {
-                        var memberProblems = VerifyMembers(module, typeMappings, fnaDefinitions, stubDefinitions);
+                        var memberProblems = VerifyMembers(module, typeMappings, fnaDefinitions, stubDefinitions, legacyColorConstructors);
                         if (memberProblems.Count > 0)
                         {
                             foreach (var problem in memberProblems)
@@ -184,6 +207,15 @@ internal static class Program
                         assembly.Name.HasPublicKey = false;
                         module.Attributes &= ~ModuleAttributes.StrongNameSigned;
                     }
+                    foreach (var constructor in legacyColorConstructors)
+                    {
+                        // Byte arguments already occupy int32 slots on the IL evaluation stack.
+                        foreach (var parameter in constructor.Parameters)
+                            parameter.ParameterType = module.TypeSystem.Int32;
+                    }
+                    if (legacyColorConstructors.Count > 0)
+                        Console.WriteLine($"  Rebound {legacyColorConstructors.Count} XNA 3.0/3.1 Color constructor reference(s) to FNA Color(int, int, int, int)");
+
                     // Rewrite each mapped XNA type reference to its actual replacement assembly.
                     foreach (var (type, targetAssembly) in typeMappings)
                     {
@@ -203,6 +235,8 @@ internal static class Program
                             module.AssemblyReferences.Add(targetReference);
                         }
 
+                        if (IsLegacyXna3Color(type))
+                            type.Namespace = "Microsoft.Xna.Framework";
                         type.Scope = targetReference;
                     }
 
@@ -261,6 +295,243 @@ internal static class Program
         }
         catch (Exception ex) { Console.Error.WriteLine($"ERROR {ex}"); return 1; }
     }
+
+    // Repair signed assembly references in a complete staged managed assembly set.
+    // Input and --patched are never modified. All writes are to --output.
+    private static int RepairIdentities(Dictionary<string, string> opts)
+    {
+        if (!opts.TryGetValue("input", out var input) || !Directory.Exists(input))
+            throw new ArgumentException("Repair requires --input <staging-folder>");
+        if (!opts.TryGetValue("output", out var output) || string.IsNullOrWhiteSpace(output))
+            throw new ArgumentException("Repair requires --output <new-folder>");
+        string? patched = opts.GetValueOrDefault("patched");
+        if (patched != null && !Directory.Exists(patched))
+            throw new DirectoryNotFoundException(patched);
+        bool dryRun = opts.ContainsKey("dry-run") || opts.ContainsKey("whatif");
+        bool allowStrip = opts.ContainsKey("strip-strong-name");
+        bool normalizeArchitecture = opts.ContainsKey("normalize-architecture");
+        string inFull = Path.GetFullPath(input).TrimEnd(Path.DirectorySeparatorChar);
+        string outFull = Path.GetFullPath(output).TrimEnd(Path.DirectorySeparatorChar);
+        if (outFull.Equals(inFull, StringComparison.OrdinalIgnoreCase) ||
+            outFull.StartsWith(inFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Output must be outside input folder");
+        if (patched != null)
+        {
+            string patchFull = Path.GetFullPath(patched).TrimEnd(Path.DirectorySeparatorChar);
+            if (outFull.Equals(patchFull, StringComparison.OrdinalIgnoreCase) ||
+                outFull.StartsWith(patchFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Output must be outside patched folder");
+        }
+        if (Directory.Exists(outFull) && Directory.EnumerateFileSystemEntries(outFull).Any())
+            throw new InvalidOperationException("Output folder must be empty to avoid stale assemblies: " + outFull);
+
+        var staged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in Directory.EnumerateFiles(inFull, "*", SearchOption.AllDirectories))
+        {
+            if (!IsManagedCandidate(path)) continue;
+            staged[Path.GetRelativePath(inFull, path)] = path;
+        }
+        if (patched != null)
+            foreach (var path in Directory.EnumerateFiles(patched, "*", SearchOption.AllDirectories))
+            {
+                if (!IsManagedCandidate(path)) continue;
+                staged[Path.GetRelativePath(patched, path)] = path;
+            }
+        if (staged.Count == 0) throw new InvalidOperationException("No DLL or EXE files found");
+
+        var identities = new Dictionary<string, AssemblyNameDefinition>(StringComparer.OrdinalIgnoreCase);
+        var loaded = new Dictionary<string, AssemblyDefinition>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            foreach (var (relative, path) in staged)
+            {
+                try
+                {
+                    var asm = AssemblyDefinition.ReadAssembly(path, new ReaderParameters { InMemory = true });
+                    if (identities.ContainsKey(asm.Name.Name))
+                    {
+                        asm.Dispose();
+                        throw new InvalidOperationException("Duplicate assembly name in staging: " + relative +
+                            " (duplicate identity)");
+                    }
+                    // Establish the final identity before repairing dependent references.
+                    // Normalizing a signed assembly changes its identity when the signature is stripped.
+                    if (normalizeArchitecture &&
+                        (asm.MainModule.Attributes & ModuleAttributes.Required32Bit) != 0 &&
+                        asm.MainModule.Architecture == TargetArchitecture.I386 &&
+                        (asm.MainModule.Attributes & ModuleAttributes.ILOnly) != 0 &&
+                        (asm.Name.HasPublicKey ||
+                         (asm.MainModule.Attributes & ModuleAttributes.StrongNameSigned) != 0))
+                    {
+                        if (!allowStrip)
+                            throw new InvalidOperationException($"Architecture normalization requires stripping signature for {relative}; use --strip-strong-name");
+                        asm.Name.PublicKey = Array.Empty<byte>();
+                        asm.Name.HasPublicKey = false;
+                        asm.MainModule.Attributes &= ~ModuleAttributes.StrongNameSigned;
+                    }
+                    loaded[relative] = asm;
+                    identities.Add(asm.Name.Name, asm.Name);
+                }
+                catch (BadImageFormatException)
+                {
+                    Console.WriteLine("SKIP native/unmanaged: " + relative);
+                }
+            }
+            if (loaded.Count == 0) throw new InvalidOperationException("No managed assemblies found");
+            var modified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int iteration = 0;
+            while (true)
+            {
+                if (++iteration > loaded.Count + 1)
+                    throw new InvalidOperationException("Identity repair did not converge");
+                bool changed = false;
+                foreach (var (relative, asm) in loaded)
+                {
+                    foreach (var reference in asm.MainModule.AssemblyReferences)
+                    {
+                        if (!identities.TryGetValue(reference.Name, out var target)) continue;
+                        if (SameIdentity(reference, target)) continue;
+                        if (reference.Version != target.Version)
+                            throw new InvalidOperationException($"Version mismatch: {relative}: {reference.FullName} vs {target.FullName}");
+                        bool signed = asm.Name.HasPublicKey ||
+                            (asm.MainModule.Attributes & ModuleAttributes.StrongNameSigned) != 0;
+                        if (signed && !allowStrip)
+                            throw new InvalidOperationException($"Signed dependent {relative} must be rewritten; use --strip-strong-name for staged copies");
+                        Console.WriteLine($"REPAIR {relative}: {reference.FullName} -> {target.FullName}");
+                        reference.Version = target.Version;
+                        reference.Culture = target.Culture;
+                        reference.PublicKey = Array.Empty<byte>();
+                        reference.PublicKeyToken = target.PublicKeyToken;
+                        reference.HasPublicKey = false;
+                        modified.Add(relative);
+                        changed = true;
+                        if (signed)
+                        {
+                            Console.WriteLine("STRIP dependent identity: " + relative);
+                            asm.Name.PublicKey = Array.Empty<byte>();
+                            asm.Name.HasPublicKey = false;
+                            asm.MainModule.Attributes &= ~ModuleAttributes.StrongNameSigned;
+                        }
+                    }
+                }
+                if (!changed) break;
+            }
+            // Hide legacy SunBurn attributes from game projects.
+            foreach (var (relative, asm) in loaded)
+            {
+                if (asm.Name.Name is not ("SynapseGaming-SunBurn-Pro" or "SynapseGaming-SunBurn-Indie") ||
+                    asm.Name.Version != new Version(2, 0, 18, 7))
+                    continue;
+
+                foreach (var type in asm.MainModule.Types)
+                {
+                    if (!type.IsPublic || type.BaseType?.FullName != "System.Attribute" ||
+                        (type.FullName != "System.STAThreadAttribute" &&
+                         type.FullName != "System.SerializableAttribute"))
+                        continue;
+
+                    bool hasExternalReference = loaded.Values.Any(other =>
+                        other != asm && other.MainModule.GetTypeReferences().Any(reference =>
+                            reference.FullName == type.FullName &&
+                            reference.Scope is AssemblyNameReference scope &&
+                            scope.Name == asm.Name.Name));
+
+                    if (hasExternalReference)
+                    {
+                        Console.WriteLine($"KEEP PUBLIC {relative}: {type.FullName} is used by another staged assembly");
+                        continue;
+                    }
+
+                    if (asm.Name.HasPublicKey ||
+                        (asm.MainModule.Attributes & ModuleAttributes.StrongNameSigned) != 0)
+                        throw new InvalidOperationException($"SunBurn attribute repair requires an unsigned staged copy: {relative}");
+
+                    type.IsPublic = false;
+                    modified.Add(relative);
+                    Console.WriteLine($"INTERNALIZE {relative}: {type.FullName}");
+                }
+            }
+            // Normalize only IL-only I386 assemblies which explicitly require a 32-bit process.
+            // This does not make native or mixed-mode x86 code compatible with x64.
+            int architectureNormalized = 0;
+            if (normalizeArchitecture)
+            {
+                foreach (var (relative, asm) in loaded)
+                {
+                    var module = asm.MainModule;
+                    bool requires32Bit = (module.Attributes & ModuleAttributes.Required32Bit) != 0;
+                    if (!requires32Bit) continue;
+                    if (module.Architecture != TargetArchitecture.I386 ||
+                        (module.Attributes & ModuleAttributes.ILOnly) == 0)
+                        throw new InvalidOperationException($"Cannot safely normalize non-IL-only/I386 assembly: {relative}");
+                    bool signed = asm.Name.HasPublicKey ||
+                        (module.Attributes & ModuleAttributes.StrongNameSigned) != 0;
+                    if (signed && !allowStrip)
+                        throw new InvalidOperationException($"Architecture normalization requires stripping signature for {relative}; use --strip-strong-name");
+                    if (signed)
+                    {
+                        asm.Name.PublicKey = Array.Empty<byte>();
+                        asm.Name.HasPublicKey = false;
+                        module.Attributes &= ~ModuleAttributes.StrongNameSigned;
+                    }
+                    module.Attributes &= ~ModuleAttributes.Required32Bit;
+                    modified.Add(relative);
+                    architectureNormalized++;
+                    Console.WriteLine($"NORMALIZE x64-compatible IL: {relative} (32BITREQ cleared)");
+                }
+            }
+            int unresolved = 0;
+            foreach (var (relative, asm) in loaded)
+                foreach (var reference in asm.MainModule.AssemblyReferences)
+                    if (identities.TryGetValue(reference.Name, out var target) && !SameIdentity(reference, target))
+                    {
+                        Console.Error.WriteLine($"UNRESOLVED {relative}: {reference.FullName} != {target.FullName}");
+                        unresolved++;
+                    }
+            if (unresolved > 0) return 2;
+            Console.WriteLine($"Identity check passed: {loaded.Count} managed assemblies; {modified.Count} changed; architecture normalized={architectureNormalized}; dry-run={dryRun}");
+            if (dryRun) return 0;
+            Directory.CreateDirectory(outFull);
+            foreach (var (relative, path) in staged)
+            {
+                string dest = Path.Combine(outFull, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                if (modified.Contains(relative)) loaded[relative].Write(dest);
+                else File.Copy(path, dest, overwrite: false);
+            }
+            // Reopen all written managed files, ensuring the serialized metadata is consistent.
+            var actual = new Dictionary<string, AssemblyNameDefinition>(StringComparer.OrdinalIgnoreCase);
+            foreach (var relative in loaded.Keys)
+            {
+                using var asm = AssemblyDefinition.ReadAssembly(Path.Combine(outFull, relative));
+                actual.Add(asm.Name.Name, asm.Name);
+                if (normalizeArchitecture &&
+                    (asm.MainModule.Attributes & ModuleAttributes.Required32Bit) != 0 &&
+                    asm.MainModule.Architecture == TargetArchitecture.I386 &&
+                    (asm.MainModule.Attributes & ModuleAttributes.ILOnly) != 0)
+                    throw new InvalidOperationException($"Post-write architecture normalization failed: {relative}");
+            }
+            foreach (var relative in loaded.Keys)
+            {
+                using var asm = AssemblyDefinition.ReadAssembly(Path.Combine(outFull, relative));
+                foreach (var reference in asm.MainModule.AssemblyReferences)
+                    if (actual.TryGetValue(reference.Name, out var target) && !SameIdentity(reference, target))
+                        throw new InvalidOperationException($"Post-write identity mismatch: {relative}: {reference.FullName} vs {target.FullName}");
+            }
+            Console.WriteLine("PASS: output identity graph validated at " + outFull);
+            return 0;
+        }
+        finally { foreach (var asm in loaded.Values) asm.Dispose(); }
+    }
+
+    private static bool IsManagedCandidate(string path) =>
+        Path.GetExtension(path).Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+        Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase);
+
+    private static bool SameIdentity(AssemblyNameReference a, AssemblyNameReference b) =>
+        a.Version == b.Version &&
+        string.Equals(a.Culture ?? "", b.Culture ?? "", StringComparison.OrdinalIgnoreCase) &&
+        a.PublicKeyToken.SequenceEqual(b.PublicKeyToken);
 
     // Recovery-only mode: rename invalid metadata identifiers before ILSpy decompilation.
     // This is not a general-purpose deobfuscator; it must not replace production binaries.
@@ -527,15 +798,37 @@ internal static class Program
         ModuleDefinition module,
         Dictionary<TypeReference, AssemblyNameReference> mappings,
         Dictionary<string, TypeDefinition>? fna,
-        Dictionary<string, TypeDefinition>? stub)
+        Dictionary<string, TypeDefinition>? stub,
+        List<MethodReference> legacyColorConstructors)
     {
         var issues = new SortedSet<string>(StringComparer.Ordinal);
         var mapped = mappings.ToDictionary(x => x.Key.FullName, x => x.Value.Name, StringComparer.Ordinal);
         foreach (var member in module.GetMemberReferences())
         {
-            var declaring = Unwrap(member.DeclaringType);
-            var originalScope = declaring.Scope as AssemblyNameReference;
-            string? target = mapped.GetValueOrDefault(declaring.FullName);
+            // Cecil represents CLR multidimensional array operations as member
+            // references owned by ArrayType, not by the array element class.
+            // Do not look for Get/Set/.ctor on e.g. RasterizerState itself.
+            if (member.DeclaringType is ArrayType arrayType && arrayType.Rank > 1)
+            {
+                var element = Unwrap(arrayType.ElementType);
+                if (mappings.Keys.Any(t => t.FullName == element.FullName))
+                {
+                    if (member is not MethodReference arrayMethod ||
+                        !IsValidMultidimensionalArrayMethod(arrayType, arrayMethod))
+                        issues.Add($"ARRAY MEMBER {member.FullName}: invalid multidimensional array signature");
+                }
+                continue;
+            }
+
+            // Preserve nested type identity for member lookup. The mapping table
+            // contains the outermost XNA type, but members can be declared on a
+            // nested type such as ModelMeshCollection/Enumerator.
+            var declaring = UnwrapSpecifications(member.DeclaringType);
+            var mappingOwner = declaring;
+            while (mappingOwner.DeclaringType != null)
+                mappingOwner = mappingOwner.DeclaringType;
+            var originalScope = mappingOwner.Scope as AssemblyNameReference;
+            string? target = mapped.GetValueOrDefault(mappingOwner.FullName);
             if (target == null && originalScope != null &&
                 (originalScope.Name.Equals("FNA", StringComparison.OrdinalIgnoreCase) ||
                  originalScope.Name.Equals("FNA.NetStub", StringComparison.OrdinalIgnoreCase)))
@@ -543,7 +836,7 @@ internal static class Program
             if (target == null) continue;
 
             var types = target.Equals("FNA", StringComparison.OrdinalIgnoreCase) ? fna : stub;
-            if (types == null || !types.TryGetValue(declaring.FullName, out var definition))
+            if (types == null || !types.TryGetValue(GetReplacementTypeName(declaring), out var definition))
             {
                 issues.Add($"{member.FullName}: target type not found in {target}");
                 continue;
@@ -563,6 +856,21 @@ internal static class Program
                     SameType(candidate.ReturnType, source.ReturnType) &&
                     candidate.Parameters.Zip(source.Parameters,
                         (left, right) => SameType(left.ParameterType, right.ParameterType)).All(equal => equal));
+                if (!found && target.Equals("FNA", StringComparison.OrdinalIgnoreCase) &&
+                    IsLegacyXna3Color(declaring) && ReferenceEquals(source, method) &&
+                    source.Name == ".ctor" && source.HasThis && !source.ExplicitThis &&
+                    source.CallingConvention == MethodCallingConvention.Default &&
+                    source.ReturnType.MetadataType == MetadataType.Void &&
+                    source.Parameters.Count == 4 &&
+                    source.Parameters.All(p => p.ParameterType.MetadataType == MetadataType.Byte) &&
+                    definition.Methods.Any(candidate => candidate.IsConstructor && candidate.IsPublic &&
+                        candidate.HasThis && candidate.CallingConvention == MethodCallingConvention.Default &&
+                        candidate.Parameters.Count == 4 &&
+                        candidate.Parameters.All(p => p.ParameterType.MetadataType == MetadataType.Int32)))
+                {
+                    legacyColorConstructors.Add(source);
+                    continue;
+                }
                 if (!found)
                 {
                     issues.Add($"METHOD {method.FullName} -> {target}");
@@ -600,6 +908,42 @@ internal static class Program
             }
         }
         return issues.ToList();
+    }
+
+    // CLR-supplied methods on a rectangular array. These are not declared by
+    // the array element type, so comparing against FNA's element methods is wrong.
+    private static bool IsValidMultidimensionalArrayMethod(ArrayType array, MethodReference method)
+    {
+        if (array.Rank < 2 || method.HasThis == false || method.GenericParameters.Count != 0)
+            return false;
+        var intType = array.Module.TypeSystem.Int32;
+        bool Indices(int count) => method.Parameters.Count == count &&
+            method.Parameters.All(p => SameType(p.ParameterType, intType));
+        switch (method.Name)
+        {
+            case ".ctor":
+                return SameType(method.ReturnType, array.Module.TypeSystem.Void) &&
+                    (Indices(array.Rank) || Indices(array.Rank * 2));
+            case "Get":
+                return Indices(array.Rank) && SameType(method.ReturnType, array.ElementType);
+            case "Set":
+                return method.Parameters.Count == array.Rank + 1 &&
+                    method.Parameters.Take(array.Rank).All(p => SameType(p.ParameterType, intType)) &&
+                    SameType(method.Parameters[array.Rank].ParameterType, array.ElementType) &&
+                    SameType(method.ReturnType, array.Module.TypeSystem.Void);
+            case "Address":
+                return Indices(array.Rank) && method.ReturnType is ByReferenceType byRef &&
+                    SameType(byRef.ElementType, array.ElementType);
+            default:
+                return false;
+        }
+    }
+
+    private static TypeReference UnwrapSpecifications(TypeReference type)
+    {
+        while (type is TypeSpecification specification)
+            type = specification.ElementType;
+        return type;
     }
 
     private static TypeReference Unwrap(TypeReference type)
@@ -649,8 +993,46 @@ internal static class Program
         if (left is TypeSpecification || right is TypeSpecification ||
             left is GenericParameter || right is GenericParameter)
             return false;
-        return string.Equals(left.FullName, right.FullName, StringComparison.Ordinal);
+        return string.Equals(GetReplacementTypeName(left), GetReplacementTypeName(right), StringComparison.Ordinal);
     }
+
+    private static void LogUnmappedCallSites(ModuleDefinition module, HashSet<string> missingTypes)
+    {
+        var sites = new HashSet<(string Caller, string Member)>();
+        foreach (var type in module.GetTypes())
+        {
+            foreach (var method in type.Methods)
+            {
+                if (!method.HasBody) continue;
+                foreach (var instruction in method.Body.Instructions)
+                {
+                    if (instruction.Operand is MemberReference member &&
+                        missingTypes.Any(name => member.FullName.Contains(name, StringComparison.Ordinal)))
+                    {
+                        sites.Add((method.FullName, member.FullName));
+                    }
+                }
+            }
+        }
+
+        foreach (var site in sites.OrderBy(s => s.Caller, StringComparer.Ordinal)
+                     .ThenBy(s => s.Member, StringComparer.Ordinal).Take(30))
+            Console.WriteLine($"    CALL SITE: {site.Caller} -> {site.Member}");
+        if (sites.Count > 30)
+            Console.WriteLine($"    {sites.Count - 30} additional call site(s)");
+    }
+
+    private static bool IsLegacyXna3Color(TypeReference type) =>
+        type.DeclaringType == null &&
+        type.Namespace == "Microsoft.Xna.Framework.Graphics" &&
+        type.Name == "Color" &&
+        type.Scope is AssemblyNameReference assembly &&
+        assembly.Name.Equals("Microsoft.Xna.Framework", StringComparison.OrdinalIgnoreCase) &&
+        (assembly.Version == new Version(3, 0, 0, 0) ||
+         assembly.Version == new Version(3, 1, 0, 0));
+
+    private static string GetReplacementTypeName(TypeReference type) =>
+        IsLegacyXna3Color(type) ? "Microsoft.Xna.Framework.Color" : type.FullName;
 
     private static (AssemblyNameReference assembly, HashSet<string> types)? LoadTypes(string? path)
     {
@@ -677,9 +1059,12 @@ internal static class Program
         var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < args.Length; i++)
         {
-            if (args[i].Equals("--strip-strong-name", StringComparison.OrdinalIgnoreCase))
+            if (args[i].Equals("--strip-strong-name", StringComparison.OrdinalIgnoreCase) ||
+                args[i].Equals("--dry-run", StringComparison.OrdinalIgnoreCase) ||
+                args[i].Equals("--whatif", StringComparison.OrdinalIgnoreCase) ||
+                args[i].Equals("--normalize-architecture", StringComparison.OrdinalIgnoreCase))
             {
-                result["strip-strong-name"] = "true";
+                result[args[i][2..]] = "true";
                 continue;
             }
             if (!args[i].StartsWith("--") || i + 1 >= args.Length || args[i + 1].StartsWith("--"))

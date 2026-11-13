@@ -9,21 +9,47 @@ namespace IndieGames.BuildManager.Services;
 public sealed record ProjectScanProgress(int FoldersScanned, int TotalFolders, int ProjectsFound, string Folder, bool Discovering);
 public static class ProjectScanner
 {
-    public static List<GameProject> Scan(string root, CancellationToken token=default, IProgress<ProjectScanProgress>? progress=null, string? cacheDirectory=null)
+    // Fast, disk-only snapshot for startup.
+    public static List<GameProject> LoadCached(string root, string cacheDirectory)
+    {
+        if (!Directory.Exists(root)) return [];
+        var cache = ReadCache(GetCachePath(root, cacheDirectory));
+        return cache.Where(p => !p.Key.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                .Contains(".rebuilder-launcher", StringComparer.OrdinalIgnoreCase) && File.Exists(p.Key))
+            .Select(p => ToProject(p.Key, p.Value))
+            .OrderBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string GetCachePath(string root, string cacheDirectory) => Path.Combine(cacheDirectory,
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(root).ToUpperInvariant()))) + ".json");
+
+    private static GameProject ToProject(string file, CachedProject metadata) => new()
+    {
+        Name = Path.GetFileNameWithoutExtension(file), Path = file,
+        IconPath = FindIcon(file, metadata.Icons ?? []),
+        TargetFramework = metadata.TargetFramework, PlatformTarget = metadata.PlatformTarget,
+        Platforms = metadata.Platforms, RuntimeIdentifier = metadata.RuntimeIdentifier,
+        OutputType = metadata.OutputType
+    };
+
+    public static List<GameProject> Scan(string root, CancellationToken token=default, IProgress<ProjectScanProgress>? progress=null, string? cacheDirectory=null, bool force=false, IReadOnlySet<string>? knownProjects=null)
     {
         if (!Directory.Exists(root)) return [];
         var rootDirectory = new DirectoryInfo(root);
-        string? cachePath = cacheDirectory is null ? null : Path.Combine(cacheDirectory,
-            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rootDirectory.FullName.ToUpperInvariant()))) + ".json");
+        string? cachePath = cacheDirectory is null ? null : GetCachePath(rootDirectory.FullName, cacheDirectory);
         var cached = ReadCache(cachePath);
-        var current = new Dictionary<string, CachedProject>(StringComparer.OrdinalIgnoreCase);
-        var pending = new Stack<DirectoryInfo>();
+        bool newOnly = knownProjects is not null;
+        var current = newOnly
+            ? new Dictionary<string, CachedProject>(cached, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, CachedProject>(StringComparer.OrdinalIgnoreCase);
+        var pending = new Stack<(DirectoryInfo Folder, int Depth)>();
         var result = new List<GameProject>();
-        pending.Push(rootDirectory);
+        pending.Push((rootDirectory, 0));
         int foldersScanned = 0;
         long lastReport = 0;
-        while (pending.TryPop(out var folder))
+        while (pending.TryPop(out var next))
         {
+            var (folder, depth) = next;
             token.ThrowIfCancellationRequested();
             if ((folder.Attributes & FileAttributes.ReparsePoint) != 0) continue;
             foreach (var entry in folder.EnumerateFileSystemInfos())
@@ -31,29 +57,25 @@ public static class ProjectScanner
                 token.ThrowIfCancellationRequested();
                 if (entry is DirectoryInfo child)
                 {
-                    if (child.Name is not ("obj" or "bin" or ".git" or ".vs")) pending.Push(child);
+                    string name = child.Name.ToLowerInvariant();
+                    if (name is "obj" or "bin" or ".git" or ".vs" or ".rebuilder-launcher")
+                        continue;
+                    if (newOnly && (depth >= 2 || name is "content" or "content_output" or "dll-project-backups"))
+                        continue;
+                    pending.Push((child, depth + 1));
                     continue;
                 }
                 if (entry is not FileInfo project || !project.Extension.Equals(".csproj", StringComparison.OrdinalIgnoreCase)) continue;
                 string file = project.FullName;
+                if (knownProjects?.Contains(file) == true) continue;
                 try
                 {
                     var modified = project.LastWriteTimeUtc;
                     long length = project.Length;
-                    if (!cached.TryGetValue(file, out var metadata) || metadata.Modified != modified || metadata.Length != length)
+                    if (force || !cached.TryGetValue(file, out var metadata) || metadata.Modified != modified || metadata.Length != length)
                         metadata = ReadProject(file, modified, length);
                     current[file] = metadata;
-                    result.Add(new GameProject
-                    {
-                        Name = Path.GetFileNameWithoutExtension(file),
-                        Path = file,
-                        IconPath = FindIcon(file, metadata.Icons),
-                        TargetFramework = metadata.TargetFramework,
-                        PlatformTarget = metadata.PlatformTarget,
-                        Platforms = metadata.Platforms,
-                        RuntimeIdentifier = metadata.RuntimeIdentifier,
-                        OutputType = metadata.OutputType
-                    });
+                    result.Add(ToProject(file, metadata));
                 }
                 catch (System.Xml.XmlException) { }
             }
@@ -66,7 +88,7 @@ public static class ProjectScanner
             }
         }
         token.ThrowIfCancellationRequested();
-        if (cachePath is not null && (current.Count != cached.Count ||
+        if (cachePath is not null && (force || current.Count != cached.Count ||
             current.Any(pair => !cached.TryGetValue(pair.Key, out var previous) || !ReferenceEquals(pair.Value, previous))))
             WriteCache(cachePath, current);
         progress?.Report(new(foldersScanned, foldersScanned, result.Count, rootDirectory.FullName, false));

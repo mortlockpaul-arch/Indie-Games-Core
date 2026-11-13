@@ -31,8 +31,37 @@ public static class GameTitleRepair
                 foreach(Match constructor in Regex.Matches(source.Value,@"(?m)^[ \t]*(?:public|internal|protected|private)\s+"+Regex.Escape(game.Groups["name"].Value)+@"\s*\([^)]*\)\s*(?::\s*(?:base|this)\s*\([^)]*\)\s*)?\{"))
                     candidates.Add((source.Key,source.Value,constructor));
         }
+        // Exclude the exception-only crash screen.
+        const string crashScreen = @"^\s*(?:public|internal|protected|private)\s+CrashDebugGame\s*\(\s*(?:System\.)?Exception\s+\w+\s*\)";
+        if (candidates.Count > 1 && candidates.Any(c => !Regex.IsMatch(c.Constructor.Value, crashScreen)))
+            candidates.RemoveAll(c => Regex.IsMatch(c.Constructor.Value, crashScreen));
         bool already=sources.Values.Any(s=>s.Contains(Marker));
-        if(!already && candidates.Count!=1)return $"Skipped: found {candidates.Count} unambiguous Game constructors. Set Window.Title manually for this project.";
+        if (!already && candidates.Count != 1)
+        {
+            var details = new List<string>();
+            foreach (var candidate in candidates)
+            {
+                int line = 1;
+                for (int i = 0; i < candidate.Constructor.Index; i++)
+                {
+                    if (candidate.Text[i] == '\n')
+                        line++;
+                }
+
+                string signature = Regex.Replace(
+                    candidate.Constructor.Value.TrimEnd().TrimEnd('{').TrimEnd(),
+                    @"\s+", " ");
+
+                details.Add($"  {candidate.Path}({line}): {signature}");
+            }
+
+            string summary = $"Skipped: found {candidates.Count} candidate Game constructors. " +
+                             "Set Window.Title manually for this project.";
+
+            return details.Count == 0
+                ? summary
+                : summary + Environment.NewLine + string.Join(Environment.NewLine, details);
+        }
         if(!already)
         {
             var candidate=candidates[0]; string newline=candidate.Text.Contains("\r\n") ? "\r\n" : "\n";

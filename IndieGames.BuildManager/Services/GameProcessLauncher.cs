@@ -12,6 +12,9 @@ public static class GameProcessLauncher
     public static GameLaunch Start(string executable, string logsDirectory, Action<string> log, IReadOnlyDictionary<string, string>? environment = null)
     {
         executable=Path.GetFullPath(executable);
+        // Place default game logs next to the launched executable.
+        if (string.Equals(logsDirectory, DefaultLogDirectory, StringComparison.OrdinalIgnoreCase))
+            logsDirectory = Path.Combine(Path.GetDirectoryName(executable)!, "logs");
         Directory.CreateDirectory(logsDirectory);
         string name=Path.GetFileNameWithoutExtension(executable);
         string path=Path.Combine(logsDirectory,$"{name}-{DateTime.Now:yyyyMMdd-HHmmss-fff}-{Guid.NewGuid():N}.log");
@@ -35,7 +38,7 @@ public static class GameProcessLauncher
             {
                 string text=(error ? "[stderr] " : "")+line;
                 lock(gate)writer.WriteLine(text);
-                try { log($"[{name}] {text}"); } catch (InvalidOperationException) { }
+                try { log($"[{name}] {text}"); } catch (Exception) { /* Logging must not stop game output capture. */ }
             }
             async Task Pump(StreamReader stream,bool error)
             {

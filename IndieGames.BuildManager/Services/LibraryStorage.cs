@@ -12,7 +12,7 @@ public sealed class LibraryStorage
     public string BuildCache { get; set; } = @"D:\indie-build-cache";
     public string TorrentCache { get; set; } = @"D:\indie-torrent-cache";
     public string Solution { get; set; } = @"C:\source\Indie-Games-Core\Indie-Games.slnx";
-    public string Scripts { get; set; } = @"C:\PycharmProjects\xenia-game-manager\src\scripts";
+    public string Scripts { get; set; } = @"C:\PycharmProjects\x360-game-manager\src\scripts";
     public string ZxBoxRoot { get; set; } = @"C:\source\ZXSpectrum";
     public string LegacyFnaRuntime { get; set; } = "";
     public static string SettingsPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "IndieGames.BuildManager", "storage.json");
@@ -38,7 +38,7 @@ public sealed class LibraryStorage
         string temp = SettingsPath + ".tmp";
         File.WriteAllText(temp, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true })); File.Move(temp, SettingsPath, true);
     }
-    public string GameFolder(string project) => Path.Combine(Games, ProjectKey(project));
+    public string GameFolder(string project) => Path.Combine(Games, ProjectKey(project).Replace("'", string.Empty));
     // One validated package for the XNA Python launcher, converter and manifest.
     // Never combine files from different package versions.
     public static string? FindRepairRoot()
@@ -76,22 +76,18 @@ public sealed class LibraryStorage
         if (name is "repair_manifest.json" or "run_repair.py" or "repair_xna3.py")
             return Path.Combine(RequireRepairRoot(), name);
 
-        // Other scripts can remain in their existing configured/bundled locations.
-        string? repairRoot = FindRepairRoot();
-        if (repairRoot is not null)
+        // The configured shared scripts folder is authoritative. Bundled files are a fallback
+        // for portable/standalone installations only.
+        if (!string.IsNullOrWhiteSpace(Scripts))
         {
-            string candidate = Path.Combine(repairRoot, name);
-            if (File.Exists(candidate)) return candidate;
+            string shared = Path.Combine(Scripts, name);
+            if (File.Exists(shared)) return shared;
         }
         string bundled = Path.Combine(AppContext.BaseDirectory, "scripts", name);
         if (File.Exists(bundled)) return bundled;
-        if (!string.IsNullOrWhiteSpace(Scripts))
-        {
-            string legacy = Path.Combine(Scripts, name);
-            if (File.Exists(legacy)) return legacy;
-        }
-        throw new FileNotFoundException($"Script '{name}' not found in the repair package, bundled scripts or configured scripts directory.", name);
+        throw new FileNotFoundException($"Script '{name}' not found in shared scripts or bundled fallback.", name);
     }
+
     public static string ProjectKey(string project) => Path.GetFileNameWithoutExtension(project) + "-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(project).ToUpperInvariant())))[..10];
     public string SdkWorkingDirectory(string project)
     {
@@ -108,9 +104,8 @@ public sealed class LibraryStorage
     public IEnumerable<string> BuildArguments(string project)
     {
         Validate();
-        string BundledLayout(string name) { string path=Path.Combine(AppContext.BaseDirectory,"scripts",name);return File.Exists(path)?path:ScriptPath(name); }
-        yield return "-p:CustomAfterDirectoryBuildProps=" + BundledLayout("BuildManager.Layout.props");
-        yield return "-p:CustomBeforeMicrosoftCommonTargets=" + BundledLayout("BuildManager.Layout.targets");
+        yield return "-p:CustomAfterDirectoryBuildProps=" + ScriptPath("BuildManager.Layout.props");
+        yield return "-p:CustomBeforeMicrosoftCommonTargets=" + ScriptPath("BuildManager.Layout.targets");
         yield return "-p:BuildManagerCache=" + BuildCache;
         yield return "-p:BuildManagerMainProject=" + Path.GetFullPath(project);
         yield return "-p:BuildManagerGameOutput=" + GameFolder(project);

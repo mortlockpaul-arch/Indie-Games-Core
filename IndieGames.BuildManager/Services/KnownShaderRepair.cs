@@ -29,7 +29,7 @@ public static class KnownShaderRepair
     sealed record Plan(string Name, string Asset, string Source, byte[] Template);
 
     public static async Task<IReadOnlyList<Result>> RepairAsync(string projectPath, Action<string> log,
-        CancellationToken token, string? compilerPath = null)
+        CancellationToken token, string? compilerPath = null, string? backupRoot = null)
     {
         projectPath = Path.GetFullPath(projectPath);
         string root = Path.GetDirectoryName(projectPath)!;
@@ -142,7 +142,7 @@ public static class KnownShaderRepair
         writes[manifestPath] = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new Manifest(1, installed), JsonOptions));
         writes[scriptPath] = script;
         token.ThrowIfCancellationRequested();
-        Commit(root, writes, log);
+        Commit(root, writes, log, backupRoot);
         results.AddRange(plans.Select(p => new Result(Relative(root, p.Asset), "Repaired", "Installed Windows shader, source, and incremental rebuild hook.")));
         Report(results, log);
         return results;
@@ -200,10 +200,10 @@ public static class KnownShaderRepair
         }
         return output.ToArray();
     }
-    static void Commit(string root, Dictionary<string, byte[]> writes, Action<string> log)
+    static void Commit(string root, Dictionary<string, byte[]> writes, Action<string> log, string? backupRoot)
     {
         var changed = writes.Where(p => !File.Exists(p.Key) || !File.ReadAllBytes(p.Key).AsSpan().SequenceEqual(p.Value)).ToList();
-        string backup = Path.Combine(root, "shader-repair-backups", DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
+        string backup = Path.Combine(backupRoot ?? Path.Combine(root, "shader-repair-backups"), DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
         var before = changed.ToDictionary(p => p.Key, p => File.Exists(p.Key) ? File.ReadAllBytes(p.Key) : null);
         foreach (var item in before.Where(p => p.Value != null))
         {

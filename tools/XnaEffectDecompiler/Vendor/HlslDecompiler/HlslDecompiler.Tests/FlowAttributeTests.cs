@@ -1,0 +1,158 @@
+using HlslDecompiler.DirectXShaderModel;
+using NUnit.Framework;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+namespace HlslDecompiler.Tests;
+
+/// <summary>
+/// With <see cref="HlslWriter.WritesFlowAttributes"/>, the recompile has as many
+/// ifs and loops as the original; without, fxc may flatten and unroll.
+/// </summary>
+[TestFixture]
+[Category("Recompile")]
+// Each case writes to its own path and shares nothing.
+[Parallelizable(ParallelScope.All)]
+public class FlowAttributeTests
+{
+    private static readonly Dictionary<string, (string Writer, string Reason)[]> KnownDifferences = new()
+    {
+        ["ps_4_0/conditional_return"] = [("ast",
+            "One if more, which is one early return spelled the other way: the "
+            + "original moves its colour into the output and then returns with "
+            + "retc_nz, and `if (t < texcoord.x) return a;` recompiles as an if around "
+            + "the move and a ret. The same return either way; the if this test "
+            + "counts as a branch has a move in it besides the ret."),
+            ("instruction",
+            "The same early return: the instruction writer keeps the move in front "
+            + "of `if (r0.x != 0) return o;`, and fxc puts it inside the if it "
+            + "compiles the return to all the same.")],
+        ["ps_3_0/while_condition"] = [("instruction",
+            "One if more: the instruction writer spells the loop's break_ge as "
+            + "`if (r2.x >= params.x) break;` at the top of the rep, and fxc compiles "
+            + "a break in an if as if_ge/break_ne. Only a loop condition comes back "
+            + "as the one break_ge; the AST writer makes it `while (t1 < params.x)`.")],
+        ["ps_3_0/counted_loop_condition"] = [("instruction",
+            "The same break_ge as ps_3_0/while_condition, spelled as an if around "
+            + "a break in a loop of twelve; the AST writer makes it the for loop's "
+            + "second condition.")],
+        ["cs_5_0/double_loop_carry"] = [("instruction",
+            "fxc's: the instruction writer keeps the loop's double in its own "
+            + "`double d0`, and fxc carries a double variable out of a loop by "
+            + "copying it at the break, so `if (r0.w != 0) break;` becomes "
+            + "if_nz/dmov/dmov/break instead of a breakc.")],
+    };
+
+    public static IEnumerable<TestCaseData> Shaders()
+    {
+        foreach (TestCaseData data in RecompileTests.Shaders())
+        {
+            yield return new TestCaseData(data.Arguments)
+                .SetName($"KeepsFlow({data.Arguments[0]},{data.Arguments[1]})");
+        }
+    }
+
+    [TestCaseSource(nameof(Shaders))]
+    public void FlowAttributesKeepTheBranchesAndLoops(string profile, string baseFilename)
+    {
+        if (!ShaderCompiler.IsAvailable)
+        {
+            Assert.Ignore(ShaderCompiler.UnavailableMessage);
+        }
+
+        ShaderModel original = RecompileTests.ReadShaderModel(
+            Path.Combine("CompiledShaders", profile, baseFilename + ".fxc"));
+        (int ifs, int loops) expected = CountFlow(original);
+        if (expected == (0, 0))
+        {
+            Assert.Ignore("Neither branches nor loops.");
+        }
+
+        var differences = new List<(string Writer, string Message)>();
+        foreach ((string writer, Func<ShaderModel, HlslWriter> create) in Writers())
+        {
+            string hlslFilename = Path.Combine("FlowAttributes", profile + "_" + writer, baseFilename + ".fx");
+            string objectFilename = Path.ChangeExtension(hlslFilename, ".fxo");
+            FileUtil.MakeFolder(hlslFilename);
+            create(original).Write(hlslFilename);
+            string failure = RecompileTests.RunFxc(profile, hlslFilename, objectFilename);
+            if (failure != null)
+            {
+                differences.Add((writer, $"The {writer} writer's output does not compile:\n{failure}"));
+                continue;
+            }
+            (int ifs, int loops) actual = CountFlow(RecompileTests.ReadShaderModel(objectFilename));
+            if (actual != expected)
+            {
+                differences.Add((writer, $"The {writer} writer's recompile has {actual.ifs} ifs and "
+                    + $"{actual.loops} loops where the original has {expected.ifs} and {expected.loops}."));
+            }
+        }
+
+        string key = $"{profile}/{baseFilename}";
+        List<string> unexpected = [.. differences.Select(d => d.Message)];
+        if (KnownDifferences.TryGetValue(key, out (string Writer, string Reason)[] known))
+        {
+            foreach ((string writer, _) in known)
+            {
+                Assert.That(differences.Any(d => d.Writer == writer), Is.True,
+                    $"The {writer} writer now keeps {key}'s flow. Remove it from {nameof(KnownDifferences)}.");
+            }
+            unexpected = [.. differences.Where(d => !known.Any(k => k.Writer == d.Writer)).Select(d => d.Message)];
+        }
+        Assert.That(unexpected, Is.Empty, string.Join(Environment.NewLine, unexpected));
+        if (known != null)
+        {
+            Assert.Ignore(string.Join(" ", known.Select(k => $"Known in the {k.Writer} writer: {k.Reason}")));
+        }
+    }
+
+    private static IEnumerable<(string Name, Func<ShaderModel, HlslWriter> Create)> Writers()
+    {
+        yield return ("ast", s => new Hlsl.HlslAstWriter(s) { WritesFlowAttributes = true });
+        yield return ("instruction", s => new HlslSimpleWriter(s) { WritesFlowAttributes = true });
+    }
+
+    // An if around a lone break/continue/ret/discard is a conditional jump, not a
+    // branch: fxc writes `if (c) break;` as breakc or as if/break/endif at will.
+    private static (int Ifs, int Loops) CountFlow(ShaderModel shader)
+    {
+        IList<Instruction> instructions = shader.Instructions;
+        int ifs = 0, loops = 0;
+        for (int i = 0; i < instructions.Count; i++)
+        {
+            switch (instructions[i])
+            {
+                case D3D9Instruction d3d9:
+                    if (d3d9.Opcode is Opcode.If or Opcode.IfC && !IsJump(instructions, i)) ifs++;
+                    if (d3d9.Opcode is Opcode.Loop or Opcode.Rep) loops++;
+                    break;
+                case D3D10Instruction d3d10:
+                    if (d3d10.Opcode == D3D10Opcode.If && !IsJump(instructions, i)) ifs++;
+                    if (d3d10.Opcode == D3D10Opcode.Loop) loops++;
+                    break;
+            }
+        }
+        return (ifs, loops);
+    }
+
+    private static bool IsJump(IList<Instruction> instructions, int ifIndex)
+    {
+        if (ifIndex + 2 >= instructions.Count)
+        {
+            return false;
+        }
+        return (instructions[ifIndex + 1], instructions[ifIndex + 2]) switch
+        {
+            (D3D9Instruction body, D3D9Instruction end) =>
+                body.Opcode is Opcode.Break or Opcode.Ret or Opcode.TexKill && end.Opcode == Opcode.Endif,
+            (D3D10Instruction body, D3D10Instruction end) =>
+                body.Opcode is D3D10Opcode.Break or D3D10Opcode.Continue or D3D10Opcode.Ret
+                    or D3D10Opcode.Discard
+                && end.Opcode == D3D10Opcode.EndIf,
+            _ => false,
+        };
+    }
+}

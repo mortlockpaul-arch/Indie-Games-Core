@@ -1,0 +1,61 @@
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using Microsoft.Xna.Framework.Content;
+
+if (args.Length != 1 || !File.Exists(args[0]))
+{
+    Console.Error.WriteLine("Usage: FNA.ShaderProbe <staged-Windows-effect.xnb>");
+    return 2;
+}
+try
+{
+    using var game = new ProbeGame(Path.GetFullPath(args[0]));
+    game.Run();
+    return game.Passed ? 0 : 1;
+}
+catch (Exception e)
+{
+    Console.Error.WriteLine("FNA LOAD FAILED: " + e);
+    return 1;
+}
+
+sealed class ProbeGame : Game
+{
+    readonly GraphicsDeviceManager graphics;
+    readonly string asset;
+    bool tested;
+    public bool Passed { get; private set; }
+    public ProbeGame(string asset)
+    {
+        this.asset = asset;
+        graphics = new GraphicsDeviceManager(this);
+        graphics.PreferredBackBufferWidth = 320;
+        graphics.PreferredBackBufferHeight = 240;
+        IsMouseVisible = false;
+    }
+    protected override void LoadContent()
+    {
+        base.LoadContent();
+        var root = Path.GetDirectoryName(asset)!;
+        var name = Path.GetFileNameWithoutExtension(asset);
+        using var content = new ContentManager(Services, root);
+        Console.WriteLine("Loading via FNA ContentManager: " + asset);
+        using var effect = content.Load<Effect>(name);
+        Console.WriteLine("LOAD OK");
+        foreach (EffectParameter p in effect.Parameters)
+            Console.WriteLine("PARAM: " + p.Name + " (" + p.ParameterType + ")");
+        foreach (EffectTechnique t in effect.Techniques)
+        {
+            Console.WriteLine("TECHNIQUE: " + t.Name);
+            foreach (EffectPass p in t.Passes) Console.WriteLine("  PASS: " + p.Name);
+        }
+        if (effect.Techniques.Count == 0) throw new InvalidDataException("Effect has no techniques");
+        Passed = true;
+        tested = true;
+    }
+    protected override void Update(GameTime gameTime)
+    {
+        if (tested) Exit();
+        base.Update(gameTime);
+    }
+}

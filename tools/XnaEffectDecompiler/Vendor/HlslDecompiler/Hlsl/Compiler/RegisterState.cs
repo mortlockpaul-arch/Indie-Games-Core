@@ -2136,7 +2136,8 @@ public sealed class RegisterState
     public void DeclareRegister(D3D9RegisterKey registerKey, int writeMask)
     {
         var registerDeclaration = CreateRegisterDeclarationFromRegisterKey(registerKey, ResultModifier.None, writeMask);
-        RegisterDeclarations.Add(registerKey, registerDeclaration);
+        // Two constant table names can share one register; the register is declared once.
+        RegisterDeclarations.TryAdd(registerKey, registerDeclaration);
     }
 
     private const int ConstantRegisterSizeInBytes = 4 * sizeof(float);
@@ -2497,6 +2498,13 @@ public sealed class RegisterState
             if (RegisterDeclarations.TryGetValue(registerKey, out var existingDeclaration))
             {
                 existingDeclaration.WriteMask |= instruction.GetDestinationWriteMask();
+                // An output is half only if every write to it is: one full
+                // precision write (a `mov oC0.w, c1.x` after a mul_pp) makes it float.
+                if (registerKey.IsOutput
+                    && !instruction.GetDestinationResultModifier().HasFlag(ResultModifier.PartialPrecision))
+                {
+                    existingDeclaration.ResultModifier &= ~ResultModifier.PartialPrecision;
+                }
             }
             else
             {

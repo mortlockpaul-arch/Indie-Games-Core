@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>WinExe</OutputType>
+		<TargetFramework>net10.0-windows</TargetFramework>
+		<UseWPF>true</UseWPF>
+		<ApplicationIcon>Assets\ShaderLaboratory.ico</ApplicationIcon>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<Content Include="Assets\LiftLoop.wav"
+				 CopyToOutputDirectory="Always" />
+
+		<Resource Include="Assets\ShaderLaboratory.ico" />
+
+		<None Update="Assets\ShaderLaboratory.png"
+			  CopyToOutputDirectory="Always" />
+	</ItemGroup>
+
+</Project>

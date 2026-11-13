@@ -9,7 +9,7 @@ namespace IndieGames.BuildManager.Services;
 public static class WaveBankConverter
 {
     public sealed record Result(string Asset, string Status, string Detail);
-    private sealed record Entry(uint Flags, uint Format, uint LoopStart, uint LoopLength);
+    private sealed record Entry(uint Flags, uint Duration, uint Format, uint LoopStart, uint LoopLength);
 
     public static async Task<IReadOnlyList<Result>> ConvertAsync(string contentDirectory, string decoderExe,
         Action<string> log, CancellationToken token, bool install = true)
@@ -28,6 +28,9 @@ public static class WaveBankConverter
                 bool converted = await ConvertOneAsync(source, output, decoderExe, log, token);
                 if (!converted) { results.Add(new(relative, "Skipped", "Already little-endian PCM")); log($"SKIP wave bank: {relative} (already PCM)"); continue; }
                 token.ThrowIfCancellationRequested();
+                ValidatePcmBank(output, CountEntries(source));
+                if (await FilesEqualAsync(source, output, token))
+                    throw new InvalidDataException("Converted XWB is identical to source; refusing to install.");
                 if (install)
                 {
                     string backup = source + ".before-pcm-conversion.bak";
@@ -49,8 +52,79 @@ public static class WaveBankConverter
         return results;
     }
 
+
+    // Recover an XACT bank using WAV files from a previous vgmstream conversion.
+    // Preview/stage by default. Installation is explicit and preserves the original.
+    public static async Task<IReadOnlyList<Result>> RecoverFromDecodedAsync(
+        string contentDirectory, Action<string> log, CancellationToken token, bool install = false)
+    {
+        string content = Path.TrimEndingDirectorySeparator(Path.GetFullPath(contentDirectory));
+        string game = Path.GetDirectoryName(content)!;
+        string conversions = Path.Combine(game, "wavebank-conversion");
+        var results = new List<Result>();
+        if (!Directory.Exists(conversions))
+        {
+            log("[AUDIO] No wavebank-conversion directory; run Convert Wave Banks first.");
+            return [new Result("wavebank-conversion", "Failed", "Decoded WAV directory not found")];
+        }
+        var decodedDirectories = Directory.EnumerateDirectories(conversions, "*.xwb.decoded", SearchOption.AllDirectories)
+            .Where(d => File.Exists(Path.Combine(d, "00001.wav")))
+            .OrderByDescending(d => Directory.GetLastWriteTimeUtc(d)).ToArray();
+        string staging = Path.Combine(conversions, "pcm-recovery-" + Guid.NewGuid().ToString("N"));
+        foreach (string bank in Directory.EnumerateFiles(content, "*.xwb", SearchOption.AllDirectories))
+        {
+            token.ThrowIfCancellationRequested();
+            string relative = Path.GetRelativePath(content, bank);
+            string originalBackup = bank + ".before-pcm-conversion.bak";
+            string original = File.Exists(originalBackup) ? originalBackup : bank;
+            var candidates = decodedDirectories.Where(d => string.Equals(
+                Path.GetFileName(d), Path.GetFileName(bank) + ".decoded", StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (candidates.Length == 0)
+            {
+                log($"[AUDIO] SKIP {relative}: no matching decoded WAV directory.");
+                results.Add(new(relative, "Skipped", "No matching *.xwb.decoded directory"));
+                continue;
+            }
+            try
+            {
+                string decoded = candidates[0];
+                string output = Path.Combine(staging, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+                log($"[AUDIO] Rebuilding {relative} from {decoded}; source: {original}");
+                bool rebuilt = await ConvertOneAsync(original, output, "", log, token, decoded);
+                if (!rebuilt) throw new InvalidDataException("No PCM rebuild was performed.");
+                // A successful decoder call alone is not proof of a rebuilt PCM bank.
+                // Reject identical output and verify every entry's mini-format and data bounds.
+                ValidatePcmBank(output, entriesExpected: CountEntries(original));
+                if (await FilesEqualAsync(original, output, token))
+                    throw new InvalidDataException("PCM recovery produced a byte-identical copy of the source XWB. Installation blocked. Check whether the bank was already PCM and whether the failing XMA2 audio comes from an XNB instead.");
+                if (install)
+                {
+                    if (!File.Exists(originalBackup)) File.Copy(bank, originalBackup);
+                    string temp = bank + ".recovery-" + Guid.NewGuid().ToString("N");
+                    try { File.Copy(output, temp); File.Move(temp, bank, overwrite: true); }
+                    finally { if (File.Exists(temp)) File.Delete(temp); }
+                }
+                results.Add(new(relative, install ? "Installed" : "Staged", output));
+                log($"[AUDIO] {(install ? "Installed" : "Staged")} PCM wave bank: {output}");
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                results.Add(new(relative, "Failed", ex.Message));
+                log($"[AUDIO] FAILED {relative}: {ex.Message}");
+            }
+        }
+        Directory.CreateDirectory(staging);
+        string report = Path.Combine(staging, "report.json");
+        await File.WriteAllTextAsync(report, JsonSerializer.Serialize(results,
+            new JsonSerializerOptions { WriteIndented = true }), token);
+        log("[AUDIO] PCM recovery report: " + report);
+        return results;
+    }
+
     private static async Task<bool> ConvertOneAsync(string source, string output, string decoder,
-        Action<string> log, CancellationToken token)
+        Action<string> log, CancellationToken token, string? decodedWavDirectory = null)
     {
         uint version, headerVersion, flags, count, alignment, nameSize;
         byte[] bankName, names, buildTime;
@@ -95,13 +169,15 @@ public static class WaveBankConverter
             for (int i = 0; i < count; i++)
             {
                 long offset = metadataOffset + i * 24L;
-                entries.Add(new(Read(offset) & 15, Read(offset + 4), Read(offset + 16), Read(offset + 20)));
+                uint flagsAndDuration = Read(offset);
+                entries.Add(new(flagsAndDuration & 15, flagsAndDuration >> 4,
+                    Read(offset + 4), Read(offset + 16), Read(offset + 20)));
             }
-            if (!bigEndian && entries.All(e => (e.Format & 3) == 0)) return false;
+            if (decodedWavDirectory == null && !bigEndian && entries.All(e => (e.Format & 3) == 0)) return false;
         }
         Directory.CreateDirectory(Path.GetDirectoryName(output)!);
-        string work = output + ".decoded";
-        Directory.CreateDirectory(work);
+        string work = decodedWavDirectory ?? output + ".decoded";
+        if (decodedWavDirectory == null) Directory.CreateDirectory(work);
         string audioPath = Path.Combine(work, "pcm.bin");
         using var audio = new FileStream(audioPath, FileMode.Create, FileAccess.ReadWrite);
         using var metadata = new MemoryStream();
@@ -110,12 +186,16 @@ public static class WaveBankConverter
         {
             token.ThrowIfCancellationRequested();
             string wave = Path.Combine(work, $"{i + 1:D5}.wav");
-            await DecodeAsync(decoder, source, wave, i + 1, token);
+            if (decodedWavDirectory == null)
+                await DecodeAsync(decoder, source, wave, i + 1, token);
+            else if (!File.Exists(wave))
+                throw new FileNotFoundException($"Decoded WAV {i + 1}/{entries.Count} is missing.", wave);
             using var input = File.OpenRead(wave);
             using var reader = new BinaryReader(input);
             if (Encoding.ASCII.GetString(reader.ReadBytes(4)) != "RIFF") throw new InvalidDataException("Decoder did not produce a RIFF wave.");
             reader.ReadUInt32();
             if (Encoding.ASCII.GetString(reader.ReadBytes(4)) != "WAVE") throw new InvalidDataException("Decoder did not produce WAVE audio.");
+            (uint Start, uint EndInclusive)? decodedLoop = null;
             byte[]? format = null;
             long dataPosition = 0; uint dataLength = 0;
             while (input.Position + 8 <= input.Length)
@@ -124,6 +204,18 @@ public static class WaveBankConverter
                 uint size = reader.ReadUInt32(); long next = input.Position + size + (size & 1);
                 if (next > input.Length) throw new InvalidDataException("Truncated decoded WAV chunk.");
                 if (id == "fmt ") { if (size > 65536) throw new InvalidDataException("Invalid WAV format block."); format = reader.ReadBytes((int)size); }
+                if (id == "smpl" && size >= 60)
+                {
+                    long chunkStart = input.Position;
+                    input.Position = chunkStart + 28;
+                    uint loopCount = reader.ReadUInt32();
+                    input.Position = chunkStart + 40;
+                    uint loopType = reader.ReadUInt32();
+                    uint start = reader.ReadUInt32();
+                    uint endInclusive = reader.ReadUInt32();
+                    if (loopCount == 1 && loopType == 0 && start <= endInclusive)
+                        decodedLoop = (start, endInclusive);
+                }
                 if (id == "data") { dataPosition = input.Position; dataLength = size; }
                 input.Position = next;
             }
@@ -135,8 +227,34 @@ public static class WaveBankConverter
                 throw new InvalidDataException("PCM format cannot be represented in an XWB entry.");
             uint samples = dataLength / block;
             Entry entry = entries[i];
-            if (samples > 0x0FFFFFFF || (ulong)entry.LoopStart + entry.LoopLength > samples)
-                throw new InvalidDataException($"Decoded wave {i + 1} has invalid duration or loop points.");
+            const uint maxDuration = 0x0FFFFFFF;
+            if (samples > maxDuration)
+                throw new InvalidDataException(
+                    $"Decoded wave {i + 1}/{count} has {samples} PCM frames, exceeding the XWB limit of {maxDuration}. " +
+                    $"Source duration: {entry.Duration} frames. Decoded WAV: {wave}");
+
+            uint loopStart = entry.LoopStart;
+            uint loopLength = entry.LoopLength;
+            // XMA decoder trimming can move the loop relative to the original XWB.
+            // RIFF smpl stores an inclusive end, while XWB stores a frame count.
+            if ((entry.Format & 3) == 1 && loopLength != 0 && decodedLoop is { } loop &&
+                loop.EndInclusive < samples)
+            {
+                uint decodedLength = loop.EndInclusive - loop.Start + 1;
+                if (loopStart != loop.Start || loopLength != decodedLength)
+                    log($"{Path.GetFileName(source)}: wave {i + 1}/{count} PCM loop " +
+                        $"start/length {loopStart}/{loopLength} -> {loop.Start}/{decodedLength}");
+                loopStart = loop.Start;
+                loopLength = decodedLength;
+            }
+
+            ulong loopEnd = (ulong)loopStart + loopLength;
+            if (loopEnd > samples)
+                throw new InvalidDataException(
+                    $"Decoded wave {i + 1}/{count} has loop end {loopEnd} beyond its {samples} PCM frames. " +
+                    $"Source duration: {entry.Duration} frames, loop start: {entry.LoopStart}, loop length: {entry.LoopLength}, " +
+                    $"source codec tag: {entry.Format & 3}, source rate: {(entry.Format >> 5) & 0x3FFFF} Hz. " +
+                    $"Decoded audio: {rate} Hz, {channels} channel(s), {dataLength} PCM bytes. Decoded WAV: {wave}");
             Pad(audio, alignment);
             uint offset = checked((uint)audio.Length);
             input.Position = dataPosition;
@@ -151,7 +269,7 @@ public static class WaveBankConverter
             entryWriter.Write(entry.Flags | (samples << 4));
             entryWriter.Write((channels << 2) | (rate << 5) | (block << 23) | 0x80000000u);
             entryWriter.Write(offset); entryWriter.Write(dataLength);
-            entryWriter.Write(entry.LoopStart); entryWriter.Write(entry.LoopLength);
+            entryWriter.Write(loopStart); entryWriter.Write(loopLength);
             log($"{Path.GetFileName(source)}: decoded wave {i + 1}/{count}");
         }
         entryWriter.Flush();
@@ -176,6 +294,88 @@ public static class WaveBankConverter
         return true;
     }
 
+
+    private static int CountEntries(string path)
+    {
+        using var file = File.OpenRead(path);
+        using var reader = new BinaryReader(file);
+        string signature = Encoding.ASCII.GetString(reader.ReadBytes(4));
+        bool big = signature == "DNBW";
+        if (!big && signature != "WBND") throw new InvalidDataException("Invalid XWB signature.");
+        uint Read(long offset)
+        {
+            if (offset < 0 || offset > file.Length - 4) throw new InvalidDataException("Truncated XWB.");
+            file.Position = offset;
+            var b = reader.ReadBytes(4);
+            return big ? BinaryPrimitives.ReadUInt32BigEndian(b) : BinaryPrimitives.ReadUInt32LittleEndian(b);
+        }
+        uint bankOffset = Read(12);
+        uint count = Read(checked((long)bankOffset + 4));
+        if (count is 0 or > 100000) throw new InvalidDataException("Invalid XWB entry count.");
+        return checked((int)count);
+    }
+
+    private static void ValidatePcmBank(string path, int entriesExpected)
+    {
+        using var file = File.OpenRead(path);
+        using var reader = new BinaryReader(file);
+        if (file.Length < 148 || Encoding.ASCII.GetString(reader.ReadBytes(4)) != "WBND")
+            throw new InvalidDataException("Invalid little-endian XWB header.");
+        uint Read(long offset)
+        {
+            if (offset < 0 || offset > file.Length - 4) throw new InvalidDataException("Truncated XWB.");
+            file.Position = offset;
+            return reader.ReadUInt32();
+        }
+        uint bankOffset = Read(12), bankLength = Read(16);
+        uint entryOffset = Read(20), entryLength = Read(24);
+        uint waveOffset = Read(44), waveLength = Read(48);
+        if ((ulong)bankOffset + bankLength > (ulong)file.Length || bankLength < 96 ||
+            (ulong)entryOffset + entryLength > (ulong)file.Length ||
+            (ulong)waveOffset + waveLength > (ulong)file.Length)
+            throw new InvalidDataException("Invalid XWB segment bounds.");
+        uint count = Read(checked((long)bankOffset + 4));
+        uint stride = Read(checked((long)bankOffset + 72));
+        if (count != entriesExpected || stride != 24 || (ulong)count * stride > entryLength)
+            throw new InvalidDataException("XWB entry count or metadata size mismatch.");
+        for (int i = 0; i < entriesExpected; i++)
+        {
+            long pos = checked((long)entryOffset + i * 24L);
+            uint format = Read(pos + 4);
+            uint offset = Read(pos + 8), length = Read(pos + 12);
+            uint channels = (format >> 2) & 7, rate = (format >> 5) & 0x3FFFF;
+            uint block = (format >> 23) & 0xFF;
+            uint bits = (format >> 31) & 1;
+            if ((format & 3) != 0 || bits != 1 || channels is < 1 or > 7 ||
+                rate == 0 || block != channels * 2 || length == 0 || length % block != 0 ||
+                (ulong)offset + length > waveLength)
+                throw new InvalidDataException($"Entry {i + 1} is not valid 16-bit PCM or exceeds wave data bounds.");
+        }
+    }
+
+    private static async Task<bool> FilesEqualAsync(string a, string b, CancellationToken token)
+    {
+        var first = new FileInfo(a);
+        var second = new FileInfo(b);
+        if (first.Length != second.Length) return false;
+        using var left = File.OpenRead(a);
+        using var right = File.OpenRead(b);
+        byte[] x = new byte[81920], y = new byte[81920];
+        while (true)
+        {
+            int n = await left.ReadAsync(x, token);
+            if (n == 0) return true;
+            int read = 0;
+            while (read < n)
+            {
+                int m = await right.ReadAsync(y.AsMemory(read, n - read), token);
+                if (m == 0) return false;
+                read += m;
+            }
+            if (!x.AsSpan(0, n).SequenceEqual(y.AsSpan(0, n))) return false;
+        }
+    }
+
     private static void Pad(Stream stream, uint alignment)
     {
         while (stream.Position % alignment != 0) stream.WriteByte(0);
@@ -185,7 +385,7 @@ public static class WaveBankConverter
     {
         var start = new ProcessStartInfo(decoder) { UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (string arg in new[] { "-i", "-s", index.ToString(), "-o", output, source }) start.ArgumentList.Add(arg);
+        foreach (string arg in new[] { "-L", "-s", index.ToString(), "-o", output, source }) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start vgmstream.");
         using var registration = token.Register(() => { try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } });
         Task<string> stdout = process.StandardOutput.ReadToEndAsync();

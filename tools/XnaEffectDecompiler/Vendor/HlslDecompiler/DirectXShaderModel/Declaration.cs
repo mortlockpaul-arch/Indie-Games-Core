@@ -49,11 +49,19 @@ public class D3D9ConstantDeclaration : ConstantDeclaration
     /// </summary>
     public bool IsPreshaderInput { get; init; }
 
-    public D3D9ConstantDeclaration(string name, RegisterSet registerSet, short registerIndex, short registerCount, ShaderTypeInfo typeInfo)
+    /// <summary>
+    /// The initializer from the constant table, in register layout, or null. Each
+    /// array element, struct member and matrix row or column starts at a register
+    /// boundary; see <see cref="ShaderTypeInfo.DefaultValueRegisterCount"/>.
+    /// </summary>
+    public byte[] DefaultValue { get; init; }
+
+    public D3D9ConstantDeclaration(string name, RegisterSet registerSet, short registerIndex, short registerCount, ShaderTypeInfo typeInfo, byte[] defaultValue = null)
         : base(name, registerIndex, typeInfo)
     {
         RegisterSet = registerSet;
         RegisterCount = registerCount;
+        DefaultValue = defaultValue;
     }
 
     public bool ContainsIndex(int index)
@@ -116,7 +124,7 @@ public class RegisterDeclaration
 
     public D3D10InterpolationMode InterpolationMode { get; init; }
 
-    private string InterpolationModifier => InterpolationMode switch
+    public string InterpolationModifier => InterpolationMode switch
     {
         D3D10InterpolationMode.Constant => "nointerpolation ",
         D3D10InterpolationMode.LinearCentroid => "centroid ",
@@ -129,7 +137,7 @@ public class RegisterDeclaration
 
     public RegisterKey RegisterKey { get; }
     public string Semantic { get; }
-    public ResultModifier ResultModifier { get; }
+    public ResultModifier ResultModifier { get; set; }
 
     /// <summary>
     /// A name the semantic does not give, e.g. edges[1] for a tessellation factor
@@ -204,7 +212,7 @@ public class RegisterDeclaration
     public int WriteMask { get; set; }
 
     // PSIZE and FOG must be scalar to compile, whatever the declared mask.
-    private bool IsScalarSemantic => RegisterKey.IsOutput && (Semantic == "PSIZE" || Semantic == "FOG");
+    private bool IsScalarSemantic => Semantic == "PSIZE" || Semantic == "FOG";
 
     // For a packed register whose mask does not start at x, where the
     // highest-bit-plus-one rule would count the other declaration's components.

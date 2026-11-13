@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -32,12 +32,74 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
     MouseState previousMouse;
     readonly GamePadState[] previousPads = new GamePadState[4];
     bool controllerConnected;
+    readonly double[] overlayHoldSeconds = new double[4];
+    readonly bool[] overlayChordLatched = new bool[4];
     int selected, resolutionIndex;
     int infoScroll, logScroll, gameSelection;
     bool startupLog;
     readonly string cpuName = ReadCpuName();
     readonly string gpuNames = ReadGpuNames();
     bool wasMouseVisible;
+    bool screenshotPending;
+    string screenshotNotice = "";
+    double screenshotNoticeUntil;
+    string ScreenshotFolder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+        "Indie Games", string.Concat(GameTitle.Split(Path.GetInvalidFileNameChars())).Trim().TrimEnd('.') is { Length: > 0 } title ? title : "Game");
+    public void RequestScreenshot() => screenshotPending = true;
+    void OpenScreenshots()
+    {
+        try { Directory.CreateDirectory(ScreenshotFolder); System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(ScreenshotFolder) { UseShellExecute = true }); }
+        catch(Exception ex) { message = "Cannot open screenshots: " + ex.Message; }
+    }
+    void CaptureScreenshot(GameTime time)
+    {
+        if (!screenshotPending) return;
+        screenshotPending = false;
+        string? path = null;
+        bool created = false;
+        try
+        {
+            if (GraphicsDevice.GetRenderTargets().Length != 0)
+                throw new InvalidOperationException("Game has not returned to the backbuffer.");
+            var p = GraphicsDevice.PresentationParameters;
+            int width = p.BackBufferWidth, height = p.BackBufferHeight;
+            if (p.BackBufferFormat != SurfaceFormat.Color)
+                throw new NotSupportedException("Screenshot requires a Color backbuffer.");
+            var colors = new Color[checked(width * height)];
+            GraphicsDevice.GetBackBufferData(colors);
+            using var bitmap = new Drawing.Bitmap(width, height, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var bits = bitmap.LockBits(new Drawing.Rectangle(0,0,width,height), Drawing.Imaging.ImageLockMode.WriteOnly, Drawing.Imaging.PixelFormat.Format32bppArgb);
+            try
+            {
+                var row = new byte[checked(width * 4)];
+                for (int y = 0; y < height; y++)
+                {
+                    for (int x = 0; x < width; x++)
+                    {
+                        var c = colors[y * width + x]; int i = x * 4;
+                        row[i] = c.B; row[i+1] = c.G; row[i+2] = c.R; row[i+3] = 255;
+                    }
+                    Marshal.Copy(row, 0, IntPtr.Add(bits.Scan0, y * bits.Stride), row.Length);
+                }
+            }
+            finally { bitmap.UnlockBits(bits); }
+            Directory.CreateDirectory(ScreenshotFolder);
+            path = Path.Combine(ScreenshotFolder, DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss-fff") + "-" + Guid.NewGuid().ToString("N")[..8] + ".png");
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write))
+            { created = true; bitmap.Save(stream, Drawing.Imaging.ImageFormat.Png); }
+            screenshotNotice = "Screenshot saved";
+            message = "Saved screenshot: " + path;
+            Console.WriteLine("[SCREENSHOT] " + path);
+        }
+        catch(Exception ex)
+        {
+            if (created && path != null) { try { File.Delete(path); } catch {} }
+            screenshotNotice = "Screenshot failed";
+            message = "Screenshot failed: " + ex.Message;
+            Console.Error.WriteLine("[SCREENSHOT] " + ex);
+        }
+        screenshotNoticeUntil = time.TotalGameTime.TotalSeconds + 4;
+    }
     string message = "F1 opens settings • Escape resumes the game";
     static readonly Point[] Resolutions = { new(960,540),new(1280,720),new(1600,900),new(1920,1080),new(2560,1440) };
     public bool IsOpen { get; private set; }
@@ -106,8 +168,45 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
         bool Press(Keys key)=>keys.IsKeyDown(key)&&previousKeys.IsKeyUp(key) || key switch {
             Keys.Up=>Pad(Buttons.DPadUp)||Stick(1,1), Keys.Down=>Pad(Buttons.DPadDown)||Stick(1,-1),
             Keys.Left=>Pad(Buttons.DPadLeft)||Stick(0,-1), Keys.Right=>Pad(Buttons.DPadRight)||Stick(0,1),
-            Keys.Enter=>Pad(Buttons.A), Keys.Escape=>Pad(Buttons.B), Keys.F1=>Pad(Buttons.Start), Keys.F2=>IsOpen&&Pad(Buttons.X), _=>false };
-        if(Game.IsActive && (Press(Keys.F1)||IsOpen&&Press(Keys.Escape))) SetOpen(!IsOpen);
+            Keys.Enter=>Pad(Buttons.A), Keys.Escape=>Pad(Buttons.B), Keys.F2=>IsOpen&&Pad(Buttons.X), _=>false };
+        // Require LB + RB + START on the same controller.
+        bool toggleChord = false;
+
+        for (int i = 0; i < pads.Length; i++)
+        {
+            bool held =
+                Game.IsActive &&
+                pads[i].IsConnected &&
+                pads[i].IsButtonDown(Buttons.LeftShoulder) &&
+                pads[i].IsButtonDown(Buttons.RightShoulder) &&
+                pads[i].IsButtonDown(Buttons.Start);
+
+            if (!held)
+            {
+                overlayHoldSeconds[i] = 0;
+                overlayChordLatched[i] = false;
+                continue;
+            }
+
+            overlayHoldSeconds[i] +=
+                gameTime.ElapsedGameTime.TotalSeconds;
+
+            if (!overlayChordLatched[i] &&
+                overlayHoldSeconds[i] >= 1.0)
+            {
+                overlayChordLatched[i] = true;
+                toggleChord = true;
+            }
+        }
+
+        if (Game.IsActive &&
+            (Press(Keys.F1) ||
+             toggleChord ||
+             (IsOpen && Press(Keys.Escape))))
+        {
+            SetOpen(!IsOpen);
+        }
+        if(Game.IsActive && Press(Keys.F12)) RequestScreenshot();
         if(Game.IsActive && Press(Keys.F2)){DebugHud=!DebugHud;Save();}
         if(Game.IsActive && IsOpen)
         {
@@ -121,8 +220,8 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
             }
             if(Page==OverlayPage.Settings)
             {
-                if(Press(Keys.Up))selected=(selected+7)%8;
-                if(Press(Keys.Down))selected=(selected+1)%8;
+                if(Press(Keys.Up))selected=(selected+9)%10;
+                if(Press(Keys.Down))selected=(selected+1)%10;
                 if(Press(Keys.Left))Change(-1);if(Press(Keys.Right))Change(1);
                 if(Press(Keys.Enter))Change(1);
             }
@@ -165,6 +264,8 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
             case 5:Apply(Resolutions[resolutionIndex].X,Resolutions[resolutionIndex].Y,graphics.IsFullScreen);break;
             case 6:SetOpen(false);break;
             case 7:Game.Exit();break;
+            case 8:RequestScreenshot();break;
+            case 9:OpenScreenshots();break;
         }
     }
     public void ApplyDisplay(int width,int height,bool fullscreen) => Apply(width,height,fullscreen);
@@ -234,7 +335,7 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
     }
     void DrawHint()
     {
-        string label = controllerConnected ? "MENU / F1  Settings" : "F1  Settings";
+        string label = controllerConnected ? "Hold LB+RB+START / F1  Settings" : "F1  Settings";
         const float scale = .9f;
         int textWidth = label.Sum(c => (int)(advances[c] * scale));
         int width = textWidth + 24;
@@ -251,28 +352,47 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
     }
     void ControllerIcon(string label,int x,int y,Color tint)
     {
-        if(label.Length==1) {
-            for(int row=-11;row<=11;row++) {
-                int half=(int)Math.Sqrt(121-row*row);
-                Rect(new Rectangle(x+12-half,y+12+row,half*2+1,1),Glass(tint.R,tint.G,tint.B,190));
-                if(half>1)Rect(new Rectangle(x+13-half,y+12+row,half*2-1,1),Glass(12,20,19,245));
+        if(label.Length==1)
+        {
+            // Solid, high-contrast Xbox face buttons with a dark outer rim.
+            for(int row=-14;row<=14;row++)
+            {
+                int half=(int)Math.Sqrt(196-row*row);
+                Rect(new Rectangle(x+14-half,y+14+row,half*2+1,1),Color.Black);
             }
-            Text(label,x+7,y+3,tint,.8f);
-        } else {
-            Round(new Rectangle(x,y+1,32,23),Glass(190,217,204,130));
-            Round(new Rectangle(x+1,y+2,30,21),Glass(22,32,29,240));
-            Text(label,x+5,y+3,Color.White,.65f);
+            for(int row=-12;row<=12;row++)
+            {
+                int half=(int)Math.Sqrt(144-row*row);
+                Rect(new Rectangle(x+14-half,y+14+row,half*2+1,1),tint);
+            }
+            const float scale=1.05f;
+            int width=(int)(advances[label[0]]*scale);
+            Color ink=label=="Y"?Color.Black:Color.White;
+            int tx=x+14-width/2-1, ty=y+1;
+            if(label=="Y")DrawText(label,tx,ty,ink,scale);
+            else Text(label,tx,ty,ink,scale);
+        }
+        else
+        {
+            Round(new Rectangle(x,y+2,36,25),Color.Black);
+            Round(new Rectangle(x+1,y+3,34,23),new Color(230,235,239));
+            const float scale=.85f;
+            int width=label.Sum(c=>(int)(advances[c]*scale));
+            DrawText(label,x+(36-width)/2-1,y+3,Color.Black,scale);
         }
     }
     void ControllerHints()
     {
-        int y=447;
-        ControllerIcon("A",28,y,new Color(126,228,114));Text("Select",57,y+3,Color.White,.75f);
-        ControllerIcon("B",119,y,new Color(255,125,123));Text("Resume",148,y+3,Color.White,.75f);
-        ControllerIcon("X",221,y,new Color(116,191,255));Text("HUD",250,y+3,Color.White,.75f);
-        ControllerIcon("Y",305,y,new Color(255,220,108));Text(Page==OverlayPage.Info?"Report":Page==OverlayPage.Logs?"Log view":"Apply",334,y+3,Color.White,.75f);
-        ControllerIcon("LB",415,y,Color.White);ControllerIcon("RB",452,y,Color.White);Text("Tabs",491,y+3,Color.White,.75f);
-        Text("D-pad / stick: move",553,y+3,Color.LightGray,.7f);
+        int y=446;
+        ControllerIcon("A",28,y,new Color(24,132,58));Text("Select",62,y+4,Color.White,.8f);
+        ControllerIcon("B",124,y,new Color(190,35,48));Text("Resume",158,y+4,Color.White,.8f);
+        ControllerIcon("X",232,y,new Color(35,103,204));Text("HUD",266,y+4,Color.White,.8f);
+        if(Page!=OverlayPage.Games)
+        {
+            ControllerIcon("Y",318,y,new Color(247,204,42));Text(Page==OverlayPage.Info?"Report":Page==OverlayPage.Logs?"Log view":"Apply",352,y+4,Color.White,.8f);
+        }
+        ControllerIcon("LB",432,y,Color.White);ControllerIcon("RB",472,y,Color.White);Text("Tabs",514,y+4,Color.White,.8f);
+        Text("D-pad / stick: move",568,y+4,Color.LightGray,.75f);
     }
     void TextFit(string text,int x,int y,Color color,float scale=1,int width=700)
     {
@@ -321,7 +441,9 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
     public override void Draw(GameTime gameTime)
     {
         metrics.Frame();
-        if((!IsOpen&&!ShowHint&&!DebugHud)||batch==null||pixel==null||fontTexture==null)return;
+        CaptureScreenshot(gameTime);
+        bool showScreenshotNotice = gameTime.TotalGameTime.TotalSeconds < screenshotNoticeUntil;
+        if((!IsOpen&&!ShowHint&&!DebugHud&&!showScreenshotNotice)||batch==null||pixel==null||fontTexture==null)return;
         var blend=GraphicsDevice.BlendState;var depth=GraphicsDevice.DepthStencilState;var raster=GraphicsDevice.RasterizerState;var sampler=GraphicsDevice.SamplerStates[0];
         try
         {
@@ -329,7 +451,8 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
             {
                 batch.Begin(SpriteSortMode.Deferred,BlendState.AlphaBlend,SamplerState.LinearClamp,DepthStencilState.None,RasterizerState.CullNone);
                 if(ShowHint)DrawHint();
-                if(DebugHud){Round(new Rectangle(12,12,390,52),Glass(12,20,32,190));TextFit(metrics.Current.Summary,22,21,Color.White,.78f,370);TextFit(metrics.Current.Gpu,22,42,Accent,.73f,370);}
+                if(showScreenshotNotice){Round(new Rectangle(12,78,260,32),Glass(15,29,24,220));Text(screenshotNotice,22,82,Color.White,.85f);}
+                if(DebugHud){Round(new Rectangle(12,12,390,52),Glass(12,20,32,190));TextFit(metrics.Current.Summary,22,21,Color.White,.78f,370);TextFit(metrics.Current.MiniGpu,22,42,Accent,.73f,370);}
                 batch.End();return;
             }
             FrostedBackdrop();
@@ -368,7 +491,9 @@ public sealed class GameSettingsOverlay : DrawableGameComponent
             }
             Button("Apply resolution",new Rectangle(26,335,224,38),()=>{selected=5;Change(1);},selected==5);Button("Resume game",new Rectangle(268,335,224,38),()=>SetOpen(false),selected==6);Button("Quit game",new Rectangle(510,335,224,38),()=>Game.Exit(),selected==7);
             string controller="No controller detected";for(int i=0;i<4;i++)if(GamePad.GetState((PlayerIndex)i).IsConnected){controller="Controller connected: slot "+(i+1);break;}
-            Text(controller,28,392,Accent);TextFit(metrics.Current.Summary,28,421,Color.LightGray,.9f);
+            Button("Screenshot (F12)",new Rectangle(26,382,340,38),()=>{selected=8;RequestScreenshot();},selected==8);
+            Button("Open screenshots",new Rectangle(382,382,352,38),()=>{selected=9;OpenScreenshots();},selected==9);
+            Text(controller,28,424,Accent,.8f);
             }
             else if(Page==OverlayPage.Info)
             {

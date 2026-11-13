@@ -4,7 +4,55 @@
  Title="Global Project Catalogue" Width="1180" Height="880" MinWidth="960" MinHeight="680" WindowStartupLocation="CenterScreen"
  Background="#111827" Foreground="#E5E7EB" Closing="Window_Closing" Loaded="Window_Loaded">
  <Window.Resources>
-  <ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="Themes/ManagerTheme.xaml"/></ResourceDictionary.MergedDictionaries></ResourceDictionary>
+  <ResourceDictionary><ResourceDictionary.MergedDictionaries><ResourceDictionary Source="Themes/ManagerTheme.xaml"/></ResourceDictionary.MergedDictionaries>
+   <Style TargetType="ScrollBar">
+    <Setter Property="Width" Value="14"/>
+    <Setter Property="Template">
+     <Setter.Value>
+      <ControlTemplate TargetType="ScrollBar">
+       <Border Background="#111827" Padding="2" CornerRadius="4">
+        <Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}" IsDirectionReversed="True">
+         <Track.DecreaseRepeatButton>
+          <RepeatButton x:Name="PageBack" Opacity="0" Focusable="False" Command="ScrollBar.PageUpCommand"/>
+         </Track.DecreaseRepeatButton>
+         <Track.Thumb>
+          <Thumb x:Name="Grip" Background="#526782">
+           <Thumb.Template>
+            <ControlTemplate TargetType="Thumb">
+             <Border Background="{TemplateBinding Background}" CornerRadius="4"/>
+            </ControlTemplate>
+           </Thumb.Template>
+          </Thumb>
+         </Track.Thumb>
+         <Track.IncreaseRepeatButton>
+          <RepeatButton x:Name="PageForward" Opacity="0" Focusable="False" Command="ScrollBar.PageDownCommand"/>
+         </Track.IncreaseRepeatButton>
+        </Track>
+       </Border>
+       <ControlTemplate.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+         <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/>
+         <Setter TargetName="PageBack" Property="Command" Value="ScrollBar.PageLeftCommand"/>
+         <Setter TargetName="PageForward" Property="Command" Value="ScrollBar.PageRightCommand"/>
+        </Trigger>
+        <Trigger SourceName="Grip" Property="IsMouseOver" Value="True">
+         <Setter TargetName="Grip" Property="Background" Value="#7893B4"/>
+        </Trigger>
+        <Trigger SourceName="Grip" Property="IsDragging" Value="True">
+         <Setter TargetName="Grip" Property="Background" Value="#93C5FD"/>
+        </Trigger>
+       </ControlTemplate.Triggers>
+      </ControlTemplate>
+     </Setter.Value>
+    </Setter>
+    <Style.Triggers>
+     <Trigger Property="Orientation" Value="Horizontal">
+      <Setter Property="Width" Value="Auto"/>
+      <Setter Property="Height" Value="14"/>
+     </Trigger>
+    </Style.Triggers>
+   </Style>
+</ResourceDictionary>
  </Window.Resources>
  <Grid Margin="14">
   <Grid.RowDefinitions>
@@ -37,11 +85,11 @@
    <DataGrid.Columns>
         <DataGridTemplateColumn Header="Project" SortMemberPath="Project.Name" Width="2*" MinWidth="220">
      <DataGridTemplateColumn.CellTemplate><DataTemplate>
-      <DockPanel ToolTip="{Binding Project.Name}">
+      <DockPanel ToolTip="{Binding DisplayName}">
        <Border DockPanel.Dock="Left" Width="28" Height="28" Background="#263449" CornerRadius="5" Margin="0,0,10,0">
         <Grid><TextBlock Text="◇" Foreground="#93C5FD" HorizontalAlignment="Center" VerticalAlignment="Center"/><Image Source="{Binding Icon}" Stretch="Uniform"/></Grid>
        </Border>
-       <TextBlock Text="{Binding Project.Name}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+       <TextBlock Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
       </DockPanel>
      </DataTemplate></DataGridTemplateColumn.CellTemplate>
     </DataGridTemplateColumn>
@@ -56,11 +104,19 @@
     <DataGridTextColumn Header="Progress" Binding="{Binding Progress}" Width="75"/>
     <DataGridTextColumn Header="Peers" Binding="{Binding Peers}" Width="50"/>
     <DataGridTextColumn Header="Down / Up" Binding="{Binding Rates}" Width="155"/>
+    <DataGridTemplateColumn Header="Magnet" Width="90" CanUserSort="False">
+     <DataGridTemplateColumn.CellTemplate>
+      <DataTemplate>
+       <Button Content="Open link" Tag="{Binding}" Click="OpenMagnetLink_Click"
+               ToolTip="Open this package in your default torrent client" Padding="5,1" Margin="2"/>
+      </DataTemplate>
+     </DataGridTemplateColumn.CellTemplate>
+    </DataGridTemplateColumn>
    </DataGrid.Columns>
   </DataGrid>
   <StackPanel Grid.Row="3"><TextBlock x:Name="PackageHelpText" Text="Select a package to download, share or install." Foreground="#93C5FD" TextWrapping="Wrap" Margin="4,7"/>
-   <WrapPanel><Button Content="Start selected" Click="Download_Click" Background="#2563EB" ToolTip="Download or resume the selected packages; complete local packages seed automatically."/><Button Content="Start / resume saved" Click="StartSaved_Click"/><Button Content="Pause" Click="Pause_Click"/><Button Content="Stop" Click="Stop_Click"/><Button Content="Remove Selected" Click="Remove_Click" ToolTip="Hide locally and stop transfers; keep files. The global catalogue stays unchanged."/><Button Content="Show hidden packages" Click="ShowHidden_Click"/><Button Content="Verify And Install" Click="Install_Click"/><Button Content="Run Installed Game" Click="RunInstalled_Click"/><Button Content="Open Games Folder" Click="OpenGames_Click"/><Button Content="Cancel Operation" Click="Cancel_Click"/></WrapPanel>
-   <WrapPanel><TextBlock Text="TCP/UDP port"/><TextBox x:Name="PortBox" Text="6881" Width="65"/><CheckBox x:Name="PortForwardingBox" Content="Try router port forwarding (UPnP/NAT-PMP)"/><TextBlock x:Name="NetworkNote" Text="DHT and local-peer discovery are used; trackers are optional." Foreground="#9CA3AF"/></WrapPanel>
+   <WrapPanel><Button Content="Start selected" Click="Download_Click" Background="#2563EB" ToolTip="Download or resume the selected packages; complete local packages seed automatically."/><Button Content="Copy Magnet Link" Click="CopyMagnetLink_Click" ToolTip="Copy a magnet link for each selected package."/><Button Content="Start / resume saved" Click="StartSaved_Click"/><Button Content="Pause" Click="Pause_Click"/><Button Content="Stop" Click="Stop_Click"/><Button Content="Remove Selected" Click="Remove_Click" ToolTip="Hide locally and stop transfers; keep files. The global catalogue stays unchanged."/><Button Content="Show hidden packages" Click="ShowHidden_Click"/><Button Content="Verify And Install" Click="Install_Click"/><Button Content="Run Installed Game" Click="RunInstalled_Click"/><Button Content="Open Games Folder" Click="OpenGames_Click"/><Button Content="Cancel Operation" Click="Cancel_Click"/></WrapPanel>
+   <WrapPanel><TextBlock VerticalAlignment="Center" Text="TCP/UDP port"/><TextBox VerticalAlignment="Center" x:Name="PortBox" Text="6881" Width="65"/><CheckBox VerticalAlignment="Center" x:Name="PortForwardingBox" Content="Try router port forwarding (UPnP/NAT-PMP)"/><TextBlock VerticalAlignment="Center" x:Name="NetworkNote" Text="DHT and local-peer discovery are used; trackers are optional." Foreground="#9CA3AF"/></WrapPanel>
   </StackPanel>
   <ContentControl Grid.Row="4" x:Name="ShareHost" Visibility="Collapsed">
    <StackPanel Margin="4">

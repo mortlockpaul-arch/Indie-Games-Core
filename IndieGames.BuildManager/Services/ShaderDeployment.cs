@@ -20,11 +20,11 @@ public static class ShaderDeployment
         return path;
     }
 
-    public static IReadOnlyList<Candidate> Prepare(string gameFolder, Action<string> log, CancellationToken token)
+    public static IReadOnlyList<Candidate> Prepare(string gameFolder, Action<string> log, CancellationToken token, string? workspace = null)
     {
         string root = Path.GetFullPath(gameFolder);
         string content = Path.Combine(root, "Content");
-        string recovery = Path.Combine(root, "build", "shader-recovery");
+        string recovery = workspace ?? Path.Combine(root, "build", "shader-recovery");
         string compiled = Path.Combine(recovery, "compiled-fna");
         string staged = Path.Combine(recovery, "packaged-xnb");
         var candidates = new List<Candidate>();
@@ -40,6 +40,12 @@ public static class ShaderDeployment
                 string expected = obj.GetProperty("sourceSha256").GetString() ?? throw new InvalidDataException("Missing source hash");
                 string fxRelative = obj.GetProperty("recoveredFx").GetString() ?? throw new InvalidDataException("Missing recovered FX");
                 string fxbRelative = obj.GetProperty("compiledFxb").GetString() ?? throw new InvalidDataException("Missing compiled FXB");
+                // Reports from older recovery versions are deliberately not deployable.
+                string expectedFx = obj.GetProperty("recoveredFxSha256").GetString() ?? throw new InvalidDataException("Missing FX hash");
+                string expectedFxb = obj.GetProperty("compiledFxbSha256").GetString() ?? throw new InvalidDataException("Missing FXB hash");
+                string validation = obj.GetProperty("validation").GetString() ?? "";
+                if (validation != "fxc-compiled-only; runtime-not-verified")
+                    throw new InvalidDataException("Unknown recovery validation status");
                 string asset = Within(content, relative);
                 string fx = Within(recovery, fxRelative);
                 string fxb = Within(recovery, fxbRelative);
@@ -48,17 +54,26 @@ public static class ShaderDeployment
                     !fxb.StartsWith(compiled + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
                     !File.Exists(asset) || !File.Exists(fx) || !File.Exists(fxb)) throw new InvalidDataException("Missing or invalid source/output paths");
                 if (!Hash(asset).Equals(expected, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("Original XNB changed since recovery");
+                if (!Hash(fx).Equals(expectedFx, StringComparison.OrdinalIgnoreCase) ||
+                    !Hash(fxb).Equals(expectedFxb, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Recovered shader artifacts changed since compilation");
                 byte[] bytes = File.ReadAllBytes(fxb);
-                if (bytes.Length < 16 || bytes.Length > 64 * 1024 * 1024) throw new InvalidDataException("Invalid compiled effect size");
+                if (bytes.Length < 16 || bytes.Length > 64 * 1024 * 1024 ||
+                    bytes[0] != 0x01 || bytes[1] != 0x09 || bytes[2] != 0xFF || bytes[3] != 0xFE)
+                    throw new InvalidDataException("Invalid Windows FX 2.0 compiled effect");
                 // The review-stage report is produced only after fxc exits successfully.
                 // Packaging does not prove rendering correctness.
                 byte[] packed = KnownShaderRepair.PackEffect(bytes);
                 string package = Within(staged, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(package)!);
-                File.WriteAllBytes(package, packed);
+                if (packed.Length < 10 || packed[0] != (byte)'X' || packed[1] != (byte)'N' || packed[2] != (byte)'B' || packed[3] != (byte)'w')
+                    throw new InvalidDataException("PackEffect did not produce a Windows XNB");
+                string tempPackage = package + ".tmp-" + Guid.NewGuid().ToString("N");
+                try { File.WriteAllBytes(tempPackage, packed); File.Move(tempPackage, package, overwrite: true); }
+                finally { if (File.Exists(tempPackage)) File.Delete(tempPackage); }
                 string packageHash = Hash(package);
                 candidates.Add(new(asset, fx, fxb, package, expected, packageHash));
-                log("PACKAGED: " + relative + " (source fingerprint verified)");
+                log("PACKAGED: " + relative + " (hashes verified; FNA runtime NOT verified)");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or KeyNotFoundException)
             { log("SKIPPED: " + Path.GetFileName(report) + ": " + ex.Message); }
@@ -66,20 +81,24 @@ public static class ShaderDeployment
         return candidates;
     }
 
-    public static Summary Deploy(string gameFolder, IReadOnlyList<Candidate> candidates, Action<string> log, CancellationToken token)
+    public static Summary Deploy(string gameFolder, IReadOnlyList<Candidate> candidates, Action<string> log, CancellationToken token, string? backupRoot = null)
     {
         string root = Path.GetFullPath(gameFolder);
-        string backup = Path.Combine(root, "shader-repair-backups", "recovered-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
+        string backup = Path.Combine(backupRoot ?? Path.Combine(root, "shader-repair-backups"), "recovered-" + DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" + Guid.NewGuid().ToString("N"));
         var eligible = new List<Candidate>();
+        string contentRoot = Path.GetFullPath(Path.Combine(root, "Content")) + Path.DirectorySeparatorChar;
+        string packageRoot = Path.GetFullPath(Path.Combine(root, "build", "shader-recovery", "packaged-xnb")) + Path.DirectorySeparatorChar;
         foreach (var c in candidates)
         {
             token.ThrowIfCancellationRequested();
-            if (!File.Exists(c.Asset) || !File.Exists(c.Package) ||
+            if (!Path.GetFullPath(c.Asset).StartsWith(contentRoot, StringComparison.OrdinalIgnoreCase) ||
+                !Path.GetFullPath(c.Package).StartsWith(packageRoot, StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(c.Asset) || !File.Exists(c.Package) ||
                 !Hash(c.Asset).Equals(c.OriginalHash, StringComparison.OrdinalIgnoreCase) ||
                 !Hash(c.Package).Equals(c.PackageHash, StringComparison.OrdinalIgnoreCase))
             { log("SKIPPED changed input: " + c.Asset); continue; }
             if (c.Asset.EndsWith(".xnb", StringComparison.OrdinalIgnoreCase) &&
-                c.Asset.StartsWith(Path.Combine(root, "Content") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                Path.GetFullPath(c.Asset).StartsWith(contentRoot, StringComparison.OrdinalIgnoreCase))
                 eligible.Add(c);
         }
         if (eligible.Count == 0) return new Summary(candidates.Count, 0, candidates.Count);

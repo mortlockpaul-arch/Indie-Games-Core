@@ -1,20 +1,19 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <TargetFramework>net9.0-windows</TargetFramework>
-    <AssemblyName>FNA.AvatarCompat</AssemblyName>
-    <RootNamespace>Microsoft.Xna.Framework</RootNamespace>
-    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <PlatformTarget>x64</PlatformTarget>
-    <Nullable>disable</Nullable>
-  </PropertyGroup>
-  <ItemGroup>
-    <ProjectReference Include="..\FNA\FNA.Core.csproj" />
-  </ItemGroup>
+
+	<PropertyGroup>
+		<TargetFramework>net9.0-windows</TargetFramework>
+		<AssemblyName>FNA.AvatarCompat</AssemblyName>
+		<RootNamespace>Microsoft.Xna.Framework</RootNamespace>
+		<EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+		<PlatformTarget>AnyCPU</PlatformTarget>
+		<Nullable>disable</Nullable>
+	</PropertyGroup>
+
 	<ItemGroup>
-		<Compile Include="..\FNA.NetStub\src\Avatar\**\*.cs"
-				 Link="Avatar\%(RecursiveDir)%(Filename)%(Extension)" />
+		<ProjectReference Include="..\FNA\FNA.Core.csproj" />
+		<ProjectReference Include="..\FNA.Steamworks\FNA.Steamworks.net9.csproj" Condition="'$(NetworkBackend)' == 'Steamworks'" />
+		<ProjectReference Include="..\FNA.NetStub\FNA.NetStub.csproj" Condition="'$(NetworkBackend)' != 'Steamworks'" />
+		<Compile Include="..\FNA.NetStub\src\Avatar\**\*.cs" Link="Avatar\%(RecursiveDir)%(Filename)%(Extension)" />
 	</ItemGroup>
-	<ItemGroup>
-		<ProjectReference Include="..\FNA.Steamworks\FNA.Steamworks.net9.csproj" />
-	</ItemGroup>
+
 </Project>

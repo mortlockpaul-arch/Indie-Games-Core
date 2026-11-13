@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.1.21</Version>
+    <Version>1.1.103</Version>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
@@ -9,7 +9,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <StartupObject>IndieGames.BuildManager.App</StartupObject>
     <ApplicationIcon>DashboardIcon.ico</ApplicationIcon>
-    <SharedScriptsDirectory Condition="'$(SharedScriptsDirectory)' == ''">$(MSBuildProjectDirectory)\scripts</SharedScriptsDirectory>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="DashboardIcon.ico" />
@@ -17,34 +16,42 @@
     <Using Remove="System.Drawing" />
   </ItemGroup>
   <ItemGroup>
+    <Content Include="Sounds\*.wav" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
     <PackageReference Include="Mono.Cecil" Version="0.11.6" />
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="5.0.0" />
     <PackageReference Include="MonoTorrent" Version="3.0.2" />
-    <Compile Remove="Tests\**\*.cs" />
   </ItemGroup>
-	<ItemGroup>
-        <None Remove="scripts\**\*" />
-		<None Include="$(SharedScriptsDirectory)\*.ps1;$(SharedScriptsDirectory)\*.props;$(SharedScriptsDirectory)\*.targets" Link="scripts\%(Filename)%(Extension)">
-			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
-			<CopyToPublishDirectory>Always</CopyToPublishDirectory>
-		</None>
-		<None Update="tools\ffmpeg.exe">
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-			<ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-		</None>
-		<None Update="tools\vgmstream\**\*">
-			<CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-			<CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
-			<ExcludeFromSingleFile>true</ExcludeFromSingleFile>
-		</None>
-	</ItemGroup>
   <ItemGroup>
-    <None Include="scripts\repair_xna3.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="scripts\**\*.ps1;scripts\**\*.props;scripts\**\*.targets">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
+    </None>
+  </ItemGroup>
+  <ItemGroup>
+    <None Update="scripts\repair_xna3.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="scripts\repair_ambiguities.py" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <EmbeddedResource Include="Assets\KnownShaders\*" />
     <EmbeddedResource Include="Assets\XnaToFna.zip" LogicalName="IndieGames.BuildManager.XnaToFna.zip" />
     <EmbeddedResource Include="Assets\ShaderDemoBrowser.zip" LogicalName="IndieGames.BuildManager.ShaderDemoBrowser.zip" Condition="Exists('Assets\ShaderDemoBrowser.zip')" />
     <EmbeddedResource Include="Assets\build-help.json" LogicalName="IndieGames.BuildManager.BuildHelp.json" />
+  </ItemGroup>
+  <Target Name="ValidatePortableScripts" BeforeTargets="Build;Publish">
+    <Error Condition="!Exists('scripts/BuildManager.Layout.props')" Text="Missing scripts/BuildManager.Layout.props. Run Sync-BuildManagerScripts.ps1 before building." />
+    <Error Condition="!Exists('scripts/BuildManager.Layout.targets')" Text="Missing scripts/BuildManager.Layout.targets. Run Sync-BuildManagerScripts.ps1 before building." />
+    <Error Condition="!Exists('scripts/BuildManager.PatchXnaDependencies.ps1')" Text="Missing scripts/BuildManager.PatchXnaDependencies.ps1. Run Sync-BuildManagerScripts.ps1 before building." />
+  </Target>
+  <Target Name="ExcludeCatalogueMaintainerScripts" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <_CatalogueMaintainerScripts Include="@(None)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(None.Filename)%(None.Extension)', '(?i)^(Merge-CatalogueSubmissions|Configure-CatalogueRules).*\.ps1$'))" />
+      <_CatalogueMaintainerScripts Include="@(Content)" Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('%(Content.Filename)%(Content.Extension)', '(?i)^(Merge-CatalogueSubmissions|Configure-CatalogueRules).*\.ps1$'))" />
+      <None Remove="@(_CatalogueMaintainerScripts)" />
+      <Content Remove="@(_CatalogueMaintainerScripts)" />
+    </ItemGroup>
+  </Target>
+  <ItemGroup>
+    <Compile Include="..\FNA\src\Content\LzxDecoder.cs" Link="Services\XnbLzxDecoder.cs" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,4 @@
 ﻿using HlslDecompiler.DirectXShaderModel;
-using HlslDecompiler.DirectXShaderModel.Xenos;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -18,7 +17,6 @@ public sealed class D3D9EffectWriter
     private readonly D3D9Effect _effect;
     private readonly bool _doAstAnalysis;
     private readonly bool _writesFlowAttributes;
-    private readonly bool _xboxStates;
 
     private readonly Dictionary<string, string> _functionsByBytecode = [];
     private readonly Dictionary<string, string> _functionBodies = [];
@@ -31,10 +29,9 @@ public sealed class D3D9EffectWriter
     private bool _separate;
     private bool _anythingWritten;
 
-    public D3D9EffectWriter(D3D9Effect effect, bool doAstAnalysis, bool writesFlowAttributes = false, bool xboxStates = false)
+    public D3D9EffectWriter(D3D9Effect effect, bool doAstAnalysis, bool writesFlowAttributes = false)
     {
         _writesFlowAttributes = writesFlowAttributes;
-        _xboxStates = xboxStates;
         _effect = effect;
         _doAstAnalysis = doAstAnalysis;
     }
@@ -134,8 +131,6 @@ public sealed class D3D9EffectWriter
 
     private static ShaderModel ReadShader(byte[] bytecode)
     {
-        if (bytecode.Length >= 4 && XenosReader.IsXenos(System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytecode)))
-            return new XenosTranslator(new XenosReader(new MemoryStream(bytecode)).ReadShader()).TranslateToShaderModel();
         using var reader = new ShaderReader(new MemoryStream(bytecode));
         return reader.ReadShader();
     }
@@ -273,28 +268,14 @@ public sealed class D3D9EffectWriter
     /// </summary>
     private string StateAssignment(D3D9EffectState state, bool inSampler)
     {
-        D3D9EffectStateInfo info = _xboxStates ? D3D9EffectStates.All.Single(s => s.Name == XboxState(state.Operation)) : D3D9EffectStates.All[state.Operation];
+        D3D9EffectStateInfo info = D3D9EffectStates.All[state.Operation];
         string index = info.IsIndexed && !inSampler ? $"[{state.Index}]" : "";
         return $"{info.Name}{index} = {StateValue(state, info)};";
     }
 
-    // Mapping measured with Microsoft XNA 3.1's Xbox effect compiler; fail closed.
-    private static string XboxState(int operation) => operation switch {
-        0 => "ZEnable", 6 => "CullMode", 92 => "VertexShader", 93 => "PixelShader",
-        110 => "Texture", 111 => "AddressU", 112 => "AddressV", 113 => "AddressW",
-        115 => "MagFilter", 116 => "MinFilter", 117 => "MipFilter",
-        _ => throw new NotSupportedException("Unmapped Xbox effect state " + operation)
-    };
-
     private string StateValue(D3D9EffectState state, D3D9EffectStateInfo info)
     {
         D3D9EffectValue value = state.Value;
-        if (_xboxStates && state.Kind == D3D9StateKind.Constant && value.Data?.Length == 4) {
-            uint n = BitConverter.ToUInt32(value.Data,0);
-            if (info.Name.StartsWith("Address")) return n switch {0=>"Wrap",1=>"Mirror",2=>"Clamp",_=>throw new NotSupportedException("Unmapped Xbox address mode "+n)};
-            if (info.Name is "MinFilter" or "MagFilter" or "MipFilter") return n switch {0=>"Point",1=>"Linear",2 when info.Name=="MipFilter"=>"None",_=>throw new NotSupportedException("Unmapped Xbox filter "+n)};
-            if (info.Name=="CullMode") return n switch {0=>"None",_=>throw new NotSupportedException("Unmapped Xbox cull mode "+n)};
-        }
         switch (state.Kind)
         {
             case D3D9StateKind.Shader:
