@@ -360,6 +360,10 @@
     <Platform Solution="*|x64" Project="x64" />
     <Platform Solution="*|x86" Project="x86" />
   </Project>
+  <Project Path="D:/indie-game-archive/Retribution/Retribution.csproj">
+    <Platform Solution="*|x64" Project="x64" />
+    <Platform Solution="*|x86" Project="x86" />
+  </Project>
   <Project Path="D:/indie-game-archive/Tales of the Orange Forest (World) (XBLIG)/Tales of the Orange Forest (World) (XBLIG).csproj">
     <Platform Solution="*|Any CPU" Project="x86" />
     <Platform Solution="*|x64" Project="x64" />
@@ -439,6 +443,8 @@
   <Folder Name="/Recovered Libraries/By game/20 Games to Play with Your Mates (World) (XBLIG)/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/By Game/20 Games to Play with Your Mates (World) (XBLIG)/ISParticleEngine/ISParticleEngine.csproj" />
   </Folder>
+  <Folder Name="/Recovered Libraries/" />
+  <Folder Name="/Recovered Libraries/By game/" />
   <Folder Name="/Recovered Libraries/By game/$1 Zombie Game, The (World) (XBLIG)/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/Shared/DigitalRune.Mathematics/Variants/$1 Zombie Game, The (World) (XBLIG)/DigitalRune.Mathematics.csproj" />
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/Shared/DigitalRune.Physics.Specialized/Variants/$1 Zombie Game, The (World) (XBLIG)/DigitalRune.Physics.Specialized.csproj" />
@@ -472,6 +478,7 @@
       <Build Project="false" />
     </Project>
   </Folder>
+  <Folder Name="/Recovered Libraries/By game/Avatar Cannon (XBLIG)/" />
   <Folder Name="/Recovered Libraries/By Game/Avatar Cannon (XBLIG)/Under Review/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/_ILSpy Review/Avatar Cannon (XBLIG)/LighthouseGamesEngine/LighthouseGamesEngine.csproj">
       <Build Project="false" />
@@ -495,6 +502,7 @@
     <Platform Solution="*|x64" Project="x64" />
     <Platform Solution="*|x86" Project="x86" />
   </Project>
+  <Folder Name="/Recovered Libraries/By game/Old Spice Racers (XBLIG)/" />
   <Folder Name="/Recovered Libraries/By Game/Old Spice Racers (XBLIG)/Under Review/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/_ILSpy Review/Old Spice Racers (XBLIG)/ProjectMercury/ProjectMercury.csproj">
       <Build Project="false" />
@@ -511,6 +519,7 @@
       <Build Project="false" />
     </Project>
   </Folder>
+  <Folder Name="/Recovered Libraries/By game/Let's Draw A Picture Together! (World) (XBLIG)/" />
   <Folder Name="/Recovered Libraries/By Game/Let's Draw A Picture Together! (World) (XBLIG)/Under Review/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/_ILSpy Review/Let's Draw A Picture Together! (World) (XBLIG)/Kobingo.Xna.Library/Kobingo.Xna.Library.csproj">
       <Build Project="false" />
@@ -541,6 +550,7 @@
       <Build Project="false" />
     </Project>
   </Folder>
+  <Folder Name="/Recovered Libraries/By game/Plows in Hell/" />
   <Folder Name="/Recovered Libraries/By Game/Plows in Hell/Under Review/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/_ILSpy Review/Plows in Hell/PAGameFramework/PAGameFramework.csproj">
       <Build Project="false" />
@@ -551,6 +561,7 @@
       <Build Project="false" />
     </Project>
   </Folder>
+  <Folder Name="/Recovered Libraries/By game/Nasty (World) (XBLIG)/" />
   <Folder Name="/Recovered Libraries/By Game/Nasty (World) (XBLIG)/Under Review/">
     <Project Path="D:/indie-game-archive/Recovered DLL Projects/_ILSpy Review/Nasty (World) (XBLIG)/NastyComponent/NastyComponent.csproj">
       <Build Project="false" />

@@ -1,5 +1,0 @@
-<Solution>
-  <Project Path="../FNA/FNA.Core.csproj" />
-  <Project Path="FNAWasmRunner/template-net10.csproj" />
-  <Project Path="GameCore/GameCore.csproj" />
-</Solution>
