@@ -3648,12 +3648,42 @@ public static void ScanXnaReferences(string folder)
                         Log("Repairing legacy XNA graphics signatures");
                         exit = await ProcessRunner.RunAsync("py.exe", legacyArgs, game.Folder, Log, token);
                     }
-                    if (exit == 0 && repairAmbiguities) {
-                        string ambiguityScript = Path.Combine(AppContext.BaseDirectory, "scripts", "repair_ambiguities.py");
-                        if (!File.Exists(ambiguityScript)) ambiguityScript = _storage.ScriptPath("repair_ambiguities.py");
-                        if (!File.Exists(ambiguityScript)) throw new FileNotFoundException("Ambiguous type repair script is missing.", ambiguityScript);
-                        var arguments = new List<string> { "-3", "-X", "utf8", ambiguityScript, "--project", game.Project,
-                            "--platform", Value(TargetBox), "--configuration", Value(ConfigBox) };
+                    if (exit == 0 && repairAmbiguities)
+                    {
+                        string ambiguityScript = _storage.ScriptPath("repair_ambiguities.py");
+                        string platform = Value(TargetBox);
+                        string configuration = Value(ConfigBox);
+                        bool useVs = UseVsBox.IsChecked == true;
+                        string engine = useVs ? MsbuildPathBox.Text.Trim() : "dotnet";
+                        if (useVs && !File.Exists(engine))
+                            throw new FileNotFoundException("Specify an existing MSBuild.exe path.", engine);
+
+                        _storage.Archive = Path.GetFullPath(RootBox.Text.Trim());
+                        string core = Path.GetDirectoryName(Path.GetFullPath(_storage.Solution))!;
+                        var profile = GameBuildProfiles.Prepare(game.Project, Value(GameFrameworkBox),
+                            Value(NetworkBackendBox), Value(MonoGamePlatformBox), MonoGameVersionBox.Text.Trim(),
+                            core, _storage.BuildCache);
+                        string runtime = CompatibleRuntimeIdentifier(platform, RuntimeBox.Text);
+                        var buildArguments = new List<string>();
+                        if (!useVs) buildArguments.Add("build");
+                        buildArguments.Add(game.Project);
+                        if (useVs) buildArguments.Add("-t:Build");
+                        buildArguments.AddRange(GameBuildPropertyArguments(game.Project, configuration, platform,
+                            FrameworkBox.Text.Trim(), runtime, profile.Arguments));
+                        buildArguments.AddRange(["-nologo", "-v:q", "-p:GenerateFullPaths=true"]);
+                        if (!useVs && NoRestoreBox.IsEnabled && NoRestoreBox.IsChecked == true)
+                            buildArguments.Add("--no-restore");
+
+                        string workingDirectory = useVs ? Path.GetDirectoryName(game.Project)! :
+                            _storage.SdkWorkingDirectory(game.Project);
+                        string buildContext = System.Text.Json.JsonSerializer.Serialize(new
+                        {
+                            command = new[] { engine }.Concat(buildArguments),
+                            cwd = workingDirectory
+                        });
+                        Log($"Ambiguous Types: collecting diagnostics with {configuration} / {platform} / {profile.Framework} / {profile.Network}.");
+                        var arguments = new List<string> { "-3", "-X", "utf8", ambiguityScript,
+                            "--project", game.Project, "--build-context", buildContext };
                         if (!whatIf) arguments.Add("--apply");
                         exit = await ProcessRunner.RunAsync("py.exe", arguments, game.Folder, Log, token);
                     }
